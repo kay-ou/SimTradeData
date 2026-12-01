@@ -127,8 +127,12 @@ def build_plan(data_dir: Path, body):
                       "unit_label": "个证券" if request["mode"] == "repair" else "季度" if dataset == "fundamentals" else "份清单" if dataset == "pcf" else "历史包"}
     if dataset == "daily":
         update_summary["not_applicable_records"] = item.get("not_applicable_records", 0)
+    scope = "仅写入所选类别；保留其他数据和日期。"
+    from simtradedata.web.daily_categories import is_exchange_etf
+    if dataset == "daily" and request["mode"] in {"auto", "incremental", "refresh"} and (not request["symbols"] or any(is_exchange_etf(symbol) for symbol in request["symbols"])):
+        scope = "行情按所选范围更新，同时刷新ETF净值、历史份额及标的/汇率补充资料；保留已有有效历史。"
     return {"update_summary": update_summary, "request": request, "units": units, "unit_count": len(units), "existing_records": item["records"],
             "work_pending": not done, "status": "up_to_date" if done else "ready",
             "cached_files": local_files, "needs_calendar": dataset == "pcf" and needs_calendar,
             "missing_dates": len(item["missing_dates"]), "note": note,
-            "scope": "仅写入所选类别；保留其他数据和日期。", "before": coverage}
+            "scope": scope, "before": coverage}

@@ -19,9 +19,10 @@ class ProcessLock:
     Keep the lock file after release so contenders always lock the same file.
     """
 
-    def __init__(self, lock_file: str):
+    def __init__(self, lock_file: str, *, exit_on_contention=True):
         self.lock_file = Path(lock_file)
         self.lock_fd = None
+        self.exit_on_contention = exit_on_contention
 
     def __enter__(self):
         self.lock_file.parent.mkdir(parents=True, exist_ok=True)
@@ -37,6 +38,8 @@ class ProcessLock:
             self.lock_fd.close()
             if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                 raise
+            if not self.exit_on_contention:
+                raise RuntimeError(f"Another download process is running: {self.lock_file}") from e
             print("\nError: Another download process is running")
             print(f"Lock file: {self.lock_file}")
             sys.exit(1)

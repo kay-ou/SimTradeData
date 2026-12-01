@@ -2,7 +2,7 @@ import { t, locale } from './i18n';
 import { datasetNames, modeNames, number } from './api';
 
 const statuses = { running: '运行中', cancelling: '正在取消', completed: '已完成', failed: '失败 / 部分失败', cancelled: '已取消', interrupted: '服务中断' };
-const stages = { prepare: '检查本地数据', download: '下载缺少的数据', write: '解析并保存', verify: '检查更新结果', interrupted: '中断' };
+const stages = { prepare: '检查本地数据', download: '下载缺少的数据', write: '解析并保存', etf_research: '更新ETF补充资料', verify: '检查更新结果', interrupted: '中断' };
 const bytes = value => `${((value || 0) / 1048576).toFixed(1)} MB`;
 
 function Comparison({ job }) {
@@ -32,6 +32,7 @@ export default function Tasks({ jobs, onCancel, onRetry }) {
       const downloading = job.stage === 'download' && job.downloaded_bytes !== undefined;
       const maximum = downloading ? job.total_bytes : job.total;
       const completed = downloading ? job.downloaded_bytes : job.completed;
+      const extra = job.result?.etf_research;
       return <article className="task" key={job.id}>
         <div className="task-heading"><div><h3>{t(datasetNames[job.request.dataset])} <span className="muted">/ {t(modeNames[job.request.mode])}</span></h3><p>{job.request.start_date} — {job.request.end_date}{!!job.request.symbols?.length && <span className="cell-note">{t("本次仅处理 ")}{job.request.symbols.length}{t(" 只所选证券")}</span>} <span className="muted">· {new Date(job.started_at).toLocaleString(locale(), { hour12: false })}</span></p></div><span className={`task-status ${job.status}`}>{t(statuses[job.status])}</span></div>
         {active && overall && <div className="overall-progress"><div className="progress-label"><span>{verifying ? t("正在核验更新结果，任务尚未完成") : t("整体处理进度")}</span><strong>{verifying ? t("校验中") : `${number(job.overall_completed)} / ${number(job.overall_total)} ${t(job.unit_label) || t("季度")}`}</strong></div><progress aria-label={t("整体处理进度")} max={job.overall_total} value={verifying ? undefined : job.overall_completed} />{!job.current_unit && <p className="field-help">{t(job.message)}</p>}</div>}
@@ -39,6 +40,7 @@ export default function Tasks({ jobs, onCancel, onRetry }) {
         {active && verifying && !overall && <p className="notice">{t("正在核验更新结果，任务尚未完成。")}</p>}
         {!active && <p className={job.status === 'failed' ? 'notice error' : 'notice'}>{job.status === 'completed' ? t("本次更新已完成，已有有效数据保留。") : job.status === 'failed' ? job.result?.failed_units?.length ? t("{0} 个单元未完成；已获取并通过校验的数据已保存。", [job.result.failed_units.length]) : t("本次更新未完成，请查看错误详情后重试。") : t("更新已停止，已保存的数据保留。")}</p>}
         <Comparison job={job} />
+        {!!extra && !!(extra.etfs || extra.written || extra.skipped || extra.failed_units?.length) && <div className="comparison" role="group" aria-label={t("ETF补充资料更新结果")}><span>{t("ETF补充资料：写入 / 刷新 {0} 条，跳过 {1} 个已刷新单元，失败 {2} 个单元。", [number(extra.written), number(extra.skipped), number(extra.failed_units?.length)])}</span></div>}
         {!!job.result?.not_trading?.length && <details className="lifecycle-notes"><summary>{t("已核验无需行情补齐的请求：")}{number(job.result.not_trading.length)}</summary><ul>{job.result.not_trading.map(row => <li key={row.symbol}><strong>{row.symbol}</strong> · {t(row.detail)}{row.source_url && <> · <a href={row.source_url} target="_blank" rel="noreferrer">{t("查看依据")}</a></>}</li>)}</ul></details>}
         {!!job.result?.lifecycle_notes?.length && <details className="lifecycle-notes"><summary>{number(job.result.not_applicable)}{t(" 条记录已按证券生命周期核验")}</summary><ul>{job.result.lifecycle_notes.map(row => <li key={`${row.symbol}-${row.date}`}>{row.symbol} · {row.date} · {t(row.detail)}</li>)}</ul></details>}
         {!!job.result?.failed_units?.length && <details className="failures"><summary>{number(job.result.failed_units.length)}{t(" 个单元未完成")}</summary><ul>{job.result.failed_units.slice(0, 30).map(row => <li key={row.unit}><strong>{t(row.unit)}</strong> · {t(row.detail)}{!!row.missing_dates?.length && <span className="cell-note">{t("仍未获取的日期：")}{row.missing_dates.slice(0, 10).join(', ')}{row.missing_dates.length > 10 ? t(" 等 {0} 个日期", [row.missing_dates.length]) : ''}</span>}{row.source_errors && Object.keys(row.source_errors).length > 0 && <details className="source-diagnostics"><summary>{t("查看数据源诊断（原文）")}</summary><pre>{JSON.stringify(row.source_errors, null, 2)}</pre></details>}</li>)}</ul></details>}

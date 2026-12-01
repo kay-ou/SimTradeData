@@ -32,6 +32,7 @@ def calendar(data_dir, plan):
 
 MootdxFetcher.fetch_daily_bars = bars
 operations.update_calendar = calendar
+operations.update_etf_research = lambda *args: {'written': 0, 'skipped': 0, 'failed_units': []}
 
 if __name__ == '__main__':
     raise SystemExit(operations.main())

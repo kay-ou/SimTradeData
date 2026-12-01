@@ -658,6 +658,16 @@ def update_calendar(data_dir, plan):
     return {"written": written, "failed_units": []}
 
 
+def update_etf_research(data_dir, plan):
+    from simtradedata.etf_research import update, local_etfs
+    request = plan['request']
+    selected = local_etfs(data_dir, request['symbols']) if request['symbols'] else None
+    if selected == []:
+        return {'written': 0, 'skipped': 0, 'failed_units': []}
+    return update(data_dir, selected, request['start_date'], request['end_date'], request['mode'] == 'refresh',
+                  emit=lambda **event: emit(stage='etf_research', **event))
+
+
 def main(argv=None):
     logging.basicConfig(stream=sys.stdout, level=logging.WARNING)
     args = argv or sys.argv[1:]
@@ -675,6 +685,10 @@ def main(argv=None):
         action = {"daily": update_daily, "fundamentals": update_fundamentals, "pcf": update_pcf,
                   "calendar": update_calendar}[plan["request"]["dataset"]]
         result = action(data_dir, plan)
+        if request['dataset'] == 'daily' and request['mode'] in {'auto', 'incremental', 'refresh'}:
+            extra = update_etf_research(data_dir, plan)
+            result['etf_research'] = extra
+            result['failed_units'].extend(extra['failed_units'])
         emit(stage="verify", message="数据处理结束，正在核验结果；任务尚未完成", result=result)
         return 1 if result["failed_units"] else 0
 

@@ -75,6 +75,11 @@ class JobManager:
             return data
 
     def _include_etfs(self, request, result, start=None):
+        if self.etf_catalogue is not None and request["dataset"] == "daily" and request["mode"] == "auto":
+            from simtradedata.etf_research import pending
+            selected = request["symbols"] or None
+            if pending(self.data_dir, start or request["start_date"], request["end_date"], selected):
+                result.update(work_pending=True, status='ready')
         if self.etf_catalogue is None or request["dataset"] != "daily" or request["symbols"] or request["mode"] != "auto":
             return result
         catalogue = self.etf_catalogue.get()

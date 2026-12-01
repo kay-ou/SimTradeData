@@ -121,6 +121,23 @@ def test_unadjusted_market_rejects_duplicate_or_impossible_prices():
         market_frame(source, "513100")
 
 
+@pytest.mark.parametrize("shares,assets", [("0", "0.00"), ("---", "0.00")])
+def test_explicit_zero_scale_is_retained_without_share_signals(shares, assets):
+    html = """<table><tr><th>日期</th><th>期间申购（亿份）</th><th>期间赎回（亿份）</th>
+    <th>期末总份额（亿份）</th><th>期末净资产（亿元）</th><th>净资产变动率</th></tr>
+    <tr><td>2020-03-31</td><td>---</td><td>---</td><td>""" + shares + "</td><td>" + assets + "</td><td>---</td></tr></table>"
+    reports = pd.DataFrame({
+        "title": ["2020年第一季度报告"],
+        "available_at": [pd.Timestamp("2020-04-29", tz="UTC")],
+        "notice_id": ["notice"],
+    })
+    frame = share_history("var gmbd_apidata={content:" + json.dumps(html) + "};", reports, "513100")
+    assert frame.net_assets_100m_cny.iloc[0] == 0
+    assert not frame.signal_eligible.any()
+    with pytest.raises(ValueError, match="负"):
+        share_history("var gmbd_apidata={content:" + json.dumps(html.replace("<td>0.00</td>", "<td>-1</td>")) + "};", reports, "513100")
+
+
 def test_historical_shares_preserve_missing_values_without_fabricating_zero_flow():
     html = """<table><tr><th>日期</th><th>期间申购（亿份）</th><th>期间赎回（亿份）</th>
     <th>期末总份额（亿份）</th><th>期末净资产（亿元）</th><th>净资产变动率</th></tr>

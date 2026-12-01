@@ -2,6 +2,7 @@
 
 import zipfile
 from datetime import date, timedelta
+from pathlib import Path
 
 import duckdb
 import numpy as np
@@ -29,8 +30,8 @@ def daily_quality_condition(conn):
         AND TRY_CAST(m.de_listed_date AS DATE) IS NOT NULL
         AND s.date>=TRY_CAST(m.de_listed_date AS DATE)))"""
 
-def calendar_covers(data_dir, start, end):
-    database = data_dir / "cn.duckdb"
+def calendar_covers(data_dir, start, end, db_path=None):
+    database = Path(db_path) if db_path is not None else data_dir / "cn.duckdb"
     if not database.exists():
         return False
     last = date.fromisoformat(end)

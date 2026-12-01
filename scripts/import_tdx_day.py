@@ -3,7 +3,7 @@
 Import TDX (通达信) daily data from ZIP files or extracted directories.
 
 Data source: https://www.tdx.com.cn/article/vipdata.html
-Download: 沪深日线 (hsjday.zip) / 北交所日线 (bjday.zip)
+Download: 沪深京日线完整包 (hsjday.zip)
 
 Features:
 1. Parse TDX binary .day format (32 bytes per record)

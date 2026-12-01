@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 
 from simtradedata.fetchers.base_fetcher import BaseFetcher
+from simtradedata.resilience.retry import RetryConfig, retry
 
 INFO_FIELDS = [
     "report_unit", "cash_balance", "max_cash_ratio", "nav_percu", "nav_pre",
@@ -137,6 +138,7 @@ class EtfPcfFetcher(BaseFetcher):
             raise PcfNotAvailable(f"{symbol}: 未找到 {requested or today} 对应的 PCF 公告，不能用其他日期替代")
         return result
 
+    @retry(config=RetryConfig(max_retries=3, base_delay=2.0))
     def _download(self, symbol, requested, today):
         code, market = symbol.split(".")
         if market == "SZ":

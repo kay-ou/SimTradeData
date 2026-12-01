@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
+from requests.exceptions import HTTPError
+
 logger = logging.getLogger(__name__)
 
 # Exception types that should trigger a retry.
@@ -51,6 +53,12 @@ def is_retryable(error: BaseException) -> bool:
     # Check non-retryable types first (more specific wins).
     if isinstance(error, NON_RETRYABLE_EXCEPTIONS):
         return False
+
+    if isinstance(error, HTTPError):
+        if error.response is None:
+            return False
+        status = error.response.status_code
+        return status == 429 or (500 <= status < 600 and status not in {501, 505})
 
     # Check retryable types via isinstance (covers subclasses).
     if isinstance(error, RETRYABLE_EXCEPTIONS):

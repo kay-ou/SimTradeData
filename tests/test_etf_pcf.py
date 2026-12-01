@@ -3,11 +3,70 @@ from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import requests
 
 from simtradedata.fetchers.etf_pcf_fetcher import EtfPcfFetcher, parse_pcf
 from simtradedata.router import SmartRouter
 
 FIXTURES = Path(__file__).parent / "fixtures" / "pcf"
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_pcf_connection_reset_retries_before_recording_final_result(monkeypatch, failures):
+    import importlib
+    retry_module = importlib.import_module("simtradedata.resilience.retry")
+    monkeypatch.setattr(retry_module.time, "sleep", lambda delay: None)
+    fetcher = EtfPcfFetcher()
+    fetcher._cooldown = Mock()
+    fetcher._cooldown.is_in_cooldown.return_value = False
+    fetcher._circuit_breaker = Mock()
+    fetcher._circuit_breaker.is_available.return_value = True
+    fetcher._monitor = Mock()
+    errors = [requests.ConnectionError(f"Connection reset by peer: attempt {number}") for number in range(failures)]
+    get = Mock(side_effect=errors
+               + [Mock(content=sample("510300.SS"))])
+    monkeypatch.setattr(fetcher, "_get", get)
+    with fetcher:
+        if failures == 3:
+            with pytest.raises(requests.ConnectionError, match="reset") as error:
+                fetcher.fetch_pcf("510300.SS", "2026-11-20")
+            assert error.value is errors[-1]
+            assert get.call_count == 3
+            fetcher._cooldown.record_failure.assert_called_once()
+            fetcher._circuit_breaker.record_failure.assert_called_once()
+        else:
+            assert len(fetcher.fetch_pcf("510300.SS", "2026-11-20")) == 300
+            assert get.call_count == 2
+            fetcher._cooldown.record_failure.assert_not_called()
+            fetcher._circuit_breaker.record_success.assert_called_once()
+    fetcher._monitor.record_request.assert_called_once()
+
+
+def test_pcf_corrupt_xml_is_not_retried(monkeypatch):
+    fetcher = EtfPcfFetcher()
+    get = Mock(return_value=Mock(content=sample("510300.SS").replace(
+        b"<RecordNumber>300", b"<RecordNumber>299")))
+    monkeypatch.setattr(fetcher, "_get", get)
+    with pytest.raises(ValueError, match="count mismatch"):
+        fetcher._download("510300.SS", None, pd.Timestamp("2026-11-20").date())
+    get.assert_called_once()
+
+
+@pytest.mark.parametrize("status,retries", [(429, 3), (500, 3), (502, 3), (503, 3), (504, 3), (529, 3), (400, 1), (404, 1), (501, 1), (505, 1)])
+def test_pcf_http_retry_uses_status_codes(monkeypatch, status, retries):
+    import importlib
+
+    retry_module = importlib.import_module("simtradedata.resilience.retry")
+    monkeypatch.setattr(retry_module.time, "sleep", lambda delay: None)
+    response = requests.Response()
+    response.status_code = status
+    response.url = "https://example.test/pcf"
+    fetcher = EtfPcfFetcher()
+    fetcher._session = Mock()
+    fetcher._session.get.return_value = response
+    with pytest.raises(requests.HTTPError):
+        fetcher._download("510300.SS", None, pd.Timestamp("2026-11-20").date())
+    assert fetcher._session.get.call_count == retries
 
 
 def sample(symbol):

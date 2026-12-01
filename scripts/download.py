@@ -175,6 +175,41 @@ def run_tdx_download_and_import(db_path: str = DEFAULT_DB_PATH) -> bool:
         return False
 
 
+def run_calendar_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Refresh the complete calendar independently of the OHLCV cursor."""
+    import duckdb
+    import pandas as pd
+    from simtradedata.config.field_mappings import CN_HISTORY_START
+    from simtradedata.etf_research import default_end_date
+    from simtradedata.web.completeness import calendar_covers
+    from simtradedata.web.operations import update_calendar
+
+    database = Path(db_path)
+    start, last = CN_HISTORY_START or "2013-01-01", None
+    end = default_end_date().strftime("%Y-%m-%d")
+    try:
+        if database.exists():
+            with duckdb.connect(str(database), read_only=True) as conn:
+                tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+                if "stocks" in tables:
+                    first = conn.execute("SELECT MIN(date) FROM stocks").fetchone()[0]
+                    if first:
+                        start = min(start, str(first))
+                if "exchange_calendar" in tables:
+                    first, last = conn.execute("SELECT MIN(date),MAX(date) FROM exchange_calendar").fetchone()
+                    if first:
+                        start = min(start, str(first))
+        if calendar_covers(database.parent, start, end, db_path=database):
+            return True
+        if last and str(last) < end and calendar_covers(database.parent, start, str(last), db_path=database):
+            start = (pd.Timestamp(last) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        update_calendar(database.parent, {"request": {"start_date": start, "end_date": end}}, db_path=database)
+        return True
+    except Exception as error:
+        print(f"Error in trading calendar sync: {error}")
+        return False
+
+
 def run_mootdx_download(
     skip_fundamentals: bool = False,
     download_dir: str | None = None,
@@ -374,6 +409,9 @@ Examples:
     elif tdx_enabled:
         if not run_tdx_download_and_import():
             tdx_failed = True
+
+    if not run_calendar_sync():
+        degraded.append("trading calendar")
 
     # Phase 1: Mootdx
     mootdx_failed = False

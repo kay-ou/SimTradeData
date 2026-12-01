@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -120,6 +121,29 @@ class YFinanceFetcher(BaseFetcher):
     # Batch OHLCV download
     # ========================================
 
+    @staticmethod
+    def _future_split_factors(splits: pd.Series) -> pd.Series:
+        ratios = pd.to_numeric(splits, errors="raise").fillna(0)
+        if (ratios < 0).any() or not np.isfinite(ratios).all():
+            raise ValueError("Yahoo response contains invalid stock split ratios")
+        ratios = ratios.where(ratios > 0, 1.0)
+        # An event changes earlier observations, not its own day's prices.
+        return ratios.iloc[::-1].cumprod().iloc[::-1] / ratios
+
+    @staticmethod
+    def _unadjust_splits(frame: pd.DataFrame) -> pd.DataFrame:
+        """Restore event-date share units from Yahoo's split-adjusted history."""
+        if "Stock Splits" not in frame:
+            raise ValueError("Yahoo response omitted requested stock split events")
+        frame = frame.copy()
+        future = YFinanceFetcher._future_split_factors(frame["Stock Splits"])
+        for column in ("Open", "High", "Low", "Close", "Dividends"):
+            if column in frame:
+                frame[column] = frame[column] * future
+        if "Volume" in frame:
+            frame["Volume"] = (frame["Volume"] / future).round()
+        return frame
+
     def fetch_batch_ohlcv(
         self,
         symbols: list[str],
@@ -142,10 +166,15 @@ class YFinanceFetcher(BaseFetcher):
         yf_tickers = [convert_from_ptrade_code(s, "yfinance") for s in symbols]
 
         try:
+            # Historical chart prices reflect later splits even when
+            # auto_adjust=False. Include all events known today to undo them.
+            events_end = max(end_date, (pd.Timestamp.now(tz="America/New_York")
+                                       + pd.Timedelta(days=1)).strftime("%Y-%m-%d"))
             raw = yf.download(
                 tickers=yf_tickers,
                 start=start_date,
-                end=end_date,
+                end=events_end,
+                actions=True,
                 auto_adjust=False,
                 group_by="ticker",
                 threads=True,
@@ -180,6 +209,11 @@ class YFinanceFetcher(BaseFetcher):
                 if df.empty:
                     continue
 
+                df = self._unadjust_splits(df)
+                df = df[df.index < pd.Timestamp(end_date)]
+                if df.empty:
+                    continue
+
                 # Extract adjust factors before dropping Adj Close
                 if "Close" in df.columns and "Adj Close" in df.columns:
                     adj_rows = df.dropna(subset=["Close", "Adj Close"])
@@ -198,6 +232,11 @@ class YFinanceFetcher(BaseFetcher):
 
                 # Calculate preclose (previous day's close)
                 df["preclose"] = df["close"].shift(1)
+                # Exporters derive the ex-event reference from corporate actions.
+                event_day = df["Stock Splits"].fillna(0).ne(0)
+                if "Dividends" in df:
+                    event_day |= df["Dividends"].fillna(0).ne(0)
+                df.loc[event_day, "preclose"] = float("nan")
 
                 # Yahoo supplies no actual traded amount; keep it unknown.
                 df["money"] = float('nan')
@@ -247,7 +286,8 @@ class YFinanceFetcher(BaseFetcher):
         val_df = pd.DataFrame()
         if not ohlcv_df.empty:
             info = self._safe_get_info(ticker)
-            val_df = self._compute_valuation(ohlcv_df, income, balance, info)
+            splits = ticker.splits if info.get("sharesOutstanding") else None
+            val_df = self._compute_valuation(ohlcv_df, income, balance, info, splits)
 
         return fund_df, val_df
 
@@ -289,7 +329,8 @@ class YFinanceFetcher(BaseFetcher):
             income = None
             balance = None
 
-        return self._compute_valuation(ohlcv_df, income, balance, info)
+        splits = ticker.splits if info.get("sharesOutstanding") else None
+        return self._compute_valuation(ohlcv_df, income, balance, info, splits)
 
     def _compute_fundamentals(
         self,
@@ -421,6 +462,7 @@ class YFinanceFetcher(BaseFetcher):
         income: Optional[pd.DataFrame],
         balance: Optional[pd.DataFrame],
         info: dict,
+        split_events: Optional[pd.Series] = None,
     ) -> pd.DataFrame:
         """Compute daily valuation from pre-fetched data."""
         shares_outstanding = info.get("sharesOutstanding")
@@ -428,6 +470,15 @@ class YFinanceFetcher(BaseFetcher):
 
         if not shares_outstanding:
             return pd.DataFrame()
+
+        future = pd.Series(1.0, index=ohlcv_df.index)
+        if split_events is not None and not split_events.empty:
+            event_dates = pd.DatetimeIndex(split_events.index).tz_localize(None).normalize()
+            events = pd.Series(split_events.to_numpy(), index=event_dates).groupby(level=0).prod()
+            dates = pd.DatetimeIndex(ohlcv_df.index).tz_localize(None).normalize()
+            timeline = dates.union(events.index).sort_values()
+            factors = self._future_split_factors(events.reindex(timeline, fill_value=0))
+            future = pd.Series(factors.reindex(dates).to_numpy(), index=ohlcv_df.index)
 
         # Build quarterly metrics
         quarterly_metrics = {}
@@ -467,8 +518,8 @@ class YFinanceFetcher(BaseFetcher):
 
         # Build daily valuation
         df = ohlcv_df[["close", "volume"]].copy()
-        df["total_shares"] = float(shares_outstanding)
-        df["a_floats"] = float(float_shares) if float_shares else None
+        df["total_shares"] = float(shares_outstanding) / future
+        df["a_floats"] = float(float_shares) / future if float_shares else None
 
         # Forward-fill TTM data onto daily dates via reindex
         if ttm_data:
@@ -478,6 +529,8 @@ class YFinanceFetcher(BaseFetcher):
             ttm_daily = ttm_df.reindex(df.index, method="ffill")
             df["eps_ttm"] = ttm_daily["eps_ttm"]
             df["bvps"] = ttm_daily["bvps"]
+            df["eps_ttm"] *= future
+            df["bvps"] *= future
             df["revenue_ttm"] = ttm_daily["revenue_ttm"]
         else:
             df["eps_ttm"] = None
@@ -496,11 +549,11 @@ class YFinanceFetcher(BaseFetcher):
         df["ps_ttm"] = None
         mask = df["revenue_ttm"].notna() & (df["revenue_ttm"] != 0)
         df.loc[mask, "ps_ttm"] = (
-            df.loc[mask, "close"] * shares_outstanding / df.loc[mask, "revenue_ttm"]
+            df.loc[mask, "close"] * df.loc[mask, "total_shares"] / df.loc[mask, "revenue_ttm"]
         )
 
         # Turnover rate
-        df["turnover_rate"] = df["volume"] / shares_outstanding * 100
+        df["turnover_rate"] = df["volume"] / df["total_shares"] * 100
 
         # Select output columns
         result = df[
@@ -531,6 +584,8 @@ class YFinanceFetcher(BaseFetcher):
         # Listed date from firstTradeDateEpochUtc
         listed_date = None
         epoch = info.get("firstTradeDateEpochUtc")
+        if epoch is None and info.get("firstTradeDateMilliseconds") is not None:
+            epoch = info["firstTradeDateMilliseconds"] / 1000
         if epoch:
             listed_date = datetime.fromtimestamp(epoch, tz=timezone.utc).strftime(
                 "%Y-%m-%d"
@@ -575,6 +630,8 @@ class YFinanceFetcher(BaseFetcher):
         if actions is None or actions.empty:
             return pd.DataFrame()
 
+        actions = self._unadjust_splits(actions)
+
         result = pd.DataFrame(index=actions.index)
         result.index.name = "date"
 
@@ -591,7 +648,7 @@ class YFinanceFetcher(BaseFetcher):
         if "Stock Splits" in actions.columns:
             splits = actions["Stock Splits"]
             result["allotted_ps"] = splits.apply(
-                lambda x: x - 1.0 if x >= 1.0 else 0.0
+                lambda x: x - 1.0 if x > 0.0 else 0.0
             )
         else:
             result["allotted_ps"] = 0.0
@@ -602,7 +659,7 @@ class YFinanceFetcher(BaseFetcher):
 
         # Filter out rows where nothing happened
         result = result[
-            (result["dividend"] > 0) | (result["allotted_ps"] > 0)
+            (result["dividend"] > 0) | (result["allotted_ps"] != 0)
         ]
 
         return result

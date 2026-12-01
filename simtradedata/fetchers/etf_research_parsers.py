@@ -252,8 +252,8 @@ def share_history(text, reports, code, cutoff):
         frame[field] = pd.to_numeric(frame[field].str.replace(",", ""), errors="coerce")
     frame = clean_daily(frame, [], cutoff)
     for field in ["total_shares_100m", "net_assets_100m_cny"]:
-        if not (frame[field].dropna() > 0).all():
-            raise ValueError("历史份额或资产非正")
+        if not (frame[field].dropna() >= 0).all():
+            raise ValueError("历史份额或资产为负")
     announcements = reports.copy()
     announcements["date"] = announcements.title.map(quarter_end)
     announcements = (
@@ -270,7 +270,7 @@ def share_history(text, reports, code, cutoff):
     frame["fund_code"] = code
     frame["precision_note"] = "源表单位亿份/亿元；---保留为缺失，不假设申赎为零"
     frame["signal_eligible"] = (
-        frame.available_at.notna() & frame.total_shares_100m.notna()
+        frame.available_at.notna() & frame.total_shares_100m.gt(0)
     )
     return frame
 

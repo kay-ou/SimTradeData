@@ -1,0 +1,126 @@
+"""US reverse splits must survive conversion and database storage."""
+
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
+from simtradedata.writers.duckdb_writer import DuckDBWriter
+
+
+def test_split_and_reverse_split_events_survive_storage(monkeypatch):
+    actions = pd.DataFrame(
+        {"Stock Splits": [4.0, 0.1, 0.0, 0.0], "Dividends": [0.0, 0.0, 0.5, 0.0]},
+        index=pd.date_range("2026-01-05", periods=4, tz="America/New_York"),
+    )
+    monkeypatch.setattr(
+        "simtradedata.fetchers.yfinance_fetcher.yf.Ticker",
+        lambda symbol: SimpleNamespace(actions=actions),
+    )
+    frame = YFinanceFetcher(rate_limit=0).fetch_exrights("TEST.US")
+    assert len(frame) == 3
+    assert frame.allotted_ps.tolist() == pytest.approx([3.0, -0.9, 0.0])
+    assert frame.dividend.tolist() == [0.0, 0.0, 0.5]
+    with DuckDBWriter(":memory:") as writer:
+        writer.write_exrights("TEST.US", frame)
+        multipliers = writer.conn.execute(
+            "SELECT 1+allotted_ps FROM exrights ORDER BY date"
+        ).fetchall()
+    assert [r[0] for r in multipliers] == pytest.approx([4.0, 0.1, 1.0])
+
+
+def test_prices_volume_and_dividends_use_event_date_share_units():
+    raw = pd.DataFrame(
+        {"Open": [25.0, 26.0, 26.0], "High": [27.0, 28.0, 28.0],
+         "Low": [24.0, 25.0, 25.0], "Close": [26.0, 27.0, 27.0],
+         "Volume": [400.0, 400.0, 40.0], "Dividends": [0.5, 0.0, 0.0],
+         "Stock Splits": [0.0, 4.0, 0.1]},
+        index=pd.date_range("2026-01-05", periods=3),
+    )
+    restored = YFinanceFetcher._unadjust_splits(raw)
+    assert restored.Close.tolist() == pytest.approx([10.4, 2.7, 27.0])
+    assert restored.Volume.tolist() == pytest.approx([1000.0, 4000.0, 40.0])
+    assert restored.Dividends.tolist() == pytest.approx([0.2, 0.0, 0.0])
+    assert raw.Close.tolist() == [26.0, 27.0, 27.0]
+
+
+def test_later_split_is_undone_before_requested_end_filter(monkeypatch):
+    requested = {}
+    raw = pd.DataFrame(
+        {"Open": [25.0, 26.0], "High": [27.0, 28.0], "Low": [24.0, 25.0],
+         "Close": [26.0, 27.0], "Adj Close": [25.0, 27.0],
+         "Volume": [400.0, 400.0], "Stock Splits": [0.0, 4.0]},
+        index=pd.date_range("2026-01-05", periods=2),
+    )
+    def download(**kwargs):
+        requested.update(kwargs)
+        return raw
+    monkeypatch.setattr("simtradedata.fetchers.yfinance_fetcher.yf.download",download)
+    frames,_ = YFinanceFetcher(rate_limit=0).fetch_batch_ohlcv(
+        ["TEST.US"],"2026-01-05","2026-01-06")
+    frame = frames["TEST.US"]
+    assert requested["actions"] is True
+    assert requested["end"] > "2026-01-06"
+    assert len(frame)==1
+    assert frame.close.iloc[0]==pytest.approx(104.0)
+    assert frame.volume.iloc[0]==100.0
+
+
+def test_metadata_accepts_actual_millisecond_first_trade_field(monkeypatch):
+    monkeypatch.setattr(
+        "simtradedata.fetchers.yfinance_fetcher.yf.Ticker",
+        lambda symbol: SimpleNamespace(info={"shortName": "Test company", "firstTradeDateMilliseconds": 1619616600000}),
+    )
+    metadata = YFinanceFetcher(rate_limit=0).fetch_metadata("TEST.US")
+    assert metadata["listed_date"] == "2021-04-28"
+
+
+@pytest.mark.parametrize("ratio,price", [(4.0,25.0),(.25,100.0)])
+@pytest.mark.parametrize("export_method", ["full","delta"])
+def test_event_preclose_is_derived_in_both_exports(tmp_path, monkeypatch, ratio, price, export_method):
+    dates=pd.date_range("2026-01-05",periods=2)
+    raw=pd.DataFrame({"Open":price,"High":price,"Low":price,"Close":price,
+                      "Volume":40.,"Stock Splits":[0.,ratio]},index=dates)
+    monkeypatch.setattr("yfinance.download",lambda **kwargs:raw)
+    data,_=YFinanceFetcher(rate_limit=0).fetch_batch_ohlcv(["TEST.US"],"2026-01-05","2026-01-07")
+    assert pd.isna(data["TEST.US"].loc[dates[1],"preclose"])
+    output=tmp_path/"stocks"
+    output.mkdir()
+    with DuckDBWriter(str(tmp_path/"us.duckdb")) as writer:
+        writer.write_market_data("TEST.US",data["TEST.US"])
+        writer.write_exrights("TEST.US",pd.DataFrame({"date":[dates[1]],"allotted_ps":[ratio-1]}))
+        writer.write_trade_days(pd.DataFrame({"date":dates}))
+        if export_method=="full":
+            writer._export_stocks_batch(output,market="us")
+        else:
+            writer._export_delta_stocks_table(output,"2026-01-05","2026-01-06",market="us")
+    exported=pd.read_parquet(output/"TEST.US.parquet")
+    event=exported[exported.date==dates[1]].iloc[0]
+    assert event.preclose==pytest.approx(price)
+
+
+@pytest.mark.parametrize("method",["fetch_stock_detail","fetch_valuation_data"])
+@pytest.mark.parametrize("ratio,current_shares,current_float",[(4.,400.,240.),(.25,100.,60.)])
+def test_valuation_share_basis_is_consistent_across_splits(monkeypatch,method,ratio,current_shares,current_float):
+    quarters=pd.to_datetime(["2025-03-31","2025-06-30","2025-09-30","2025-12-31"])
+    income=pd.DataFrame([[25.]*4,[250.]*4],index=["Net Income","Total Revenue"],columns=quarters)
+    balance=pd.DataFrame([[1000.]*4],index=["Stockholders Equity"],columns=quarters)
+    ticker=SimpleNamespace(quarterly_income_stmt=income,quarterly_balance_sheet=balance,
+        info={"sharesOutstanding":current_shares,"floatShares":current_float},
+        splits=pd.Series([ratio],index=pd.DatetimeIndex(["2026-01-06"],tz="America/New_York")))
+    monkeypatch.setattr("yfinance.Ticker",lambda symbol:ticker)
+    price=25. if ratio==4. else 100.
+    volume=40. if ratio==4. else 10.
+    raw=pd.DataFrame({"close":[price*ratio,price],"volume":[volume/ratio,volume]},
+                     index=pd.date_range("2026-01-05",periods=2))
+    fetcher=YFinanceFetcher(rate_limit=0)
+    for history in [raw,raw.iloc[:1]]:
+        result=getattr(fetcher,method)("TEST.US",history)
+        valuation=result[1] if method=="fetch_stock_detail" else result
+        assert valuation.pe_ttm.tolist()==pytest.approx([100.]*len(history))
+        assert valuation.pb.tolist()==pytest.approx([10.]*len(history))
+        assert valuation.ps_ttm.tolist()==pytest.approx([10.]*len(history))
+        assert valuation.turnover_rate.tolist()==pytest.approx([10.]*len(history))
+        assert valuation.total_shares.iloc[0]==pytest.approx(current_shares/ratio)
+        assert valuation.a_floats.iloc[0]==pytest.approx(current_float/ratio)

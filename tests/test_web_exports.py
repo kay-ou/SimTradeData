@@ -104,7 +104,7 @@ def test_full_export_includes_etf_research_files_and_manifest(tmp_path, monkeypa
 
 def test_yahoo_missing_amount_stays_unknown_in_us_export(tmp_path, monkeypatch):
     from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
-    frame = pd.DataFrame({'Open':[10.], 'High':[11.], 'Low':[9.], 'Close':[10.5], 'Volume':[1000]},
+    frame = pd.DataFrame({'Open':[10.], 'High':[11.], 'Low':[9.], 'Close':[10.5], 'Volume':[1000], 'Stock Splits':[0.]},
                          index=pd.to_datetime(['2026-11-19']))
     monkeypatch.setattr('yfinance.download', lambda **kwargs: frame)
     rows, _ = YFinanceFetcher().fetch_batch_ohlcv(['AAPL.US'],'2026-11-19','2026-11-20')

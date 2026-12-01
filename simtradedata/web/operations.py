@@ -620,7 +620,7 @@ def update_pcf(data_dir, plan):
     return {"written": written, "skipped": skipped, "failed_units": failures}
 
 
-def update_calendar(data_dir, plan):
+def update_calendar(data_dir, plan, db_path=None):
     from simtradedata.router import SmartRouter
     from simtradedata.writers.duckdb_writer import DuckDBWriter
 
@@ -640,7 +640,7 @@ def update_calendar(data_dir, plan):
     if calendar["date"].nunique() != (pd.Timestamp(request["end_date"]) - pd.Timestamp(request["start_date"])).days + 1:
         raise ValueError("交易日历没有覆盖完整日期范围")
     frame = calendar[calendar["is_trading_day"]]
-    writer = DuckDBWriter(str(data_dir / "cn.duckdb"))
+    writer = DuckDBWriter(str(db_path if db_path is not None else data_dir / "cn.duckdb"))
     try:
         writer.begin()
         writer.conn.execute("CREATE TABLE IF NOT EXISTS exchange_calendar(date DATE PRIMARY KEY, is_trading_day BOOLEAN NOT NULL)")

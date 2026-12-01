@@ -242,6 +242,20 @@ def run_baostock_download(valuation_only: bool = True) -> bool:
         return False
 
 
+def run_etf_research(args):
+    from simtradedata.etf_research import parse_symbols, update
+    print("\nPhase 3: ETF NAV, shares, reference indexes and publication-time FX")
+    symbols = parse_symbols(args.etf_symbols)
+    try:
+        result = update(Path(DEFAULT_DB_PATH).parent, symbols, args.etf_start_date, args.etf_end_date, args.refresh_etf_research)
+        for failure in result["failed_units"]:
+            print(f"ETF supplement: {failure['unit']}: {failure['detail']}")
+        return not result["failed_units"]
+    except Exception as error:
+        print(f"Error in ETF supplementary update: {error}")
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Unified data download for SimTradeData",
@@ -266,7 +280,7 @@ Examples:
     parser.add_argument(
         "--source",
         type=str,
-        choices=["mootdx", "baostock", "all"],
+        choices=["mootdx", "baostock", "etf", "all"],
         default="all",
         help="Data source to download from (default: all)",
     )
@@ -275,6 +289,11 @@ Examples:
         action="store_true",
         help="Skip batch financial data download (Mootdx Affair)",
     )
+    parser.add_argument("--skip-etf-research", action="store_true", help="Skip ETF NAV/shares/index/FX supplementary update")
+    parser.add_argument("--etf-symbols", help="Comma-separated ETFs; default existing local ETF universe")
+    parser.add_argument("--etf-start-date", default="2013-01-01", help="H10 FX archive start; other supplements retain full source history")
+    parser.add_argument("--etf-end-date", help="Default most recent completed China session")
+    parser.add_argument("--refresh-etf-research", action="store_true", help="Refresh variable ETF supplementary sources")
     parser.add_argument(
         "--download-dir",
         type=str,
@@ -317,11 +336,21 @@ Examples:
     )
 
     args = parser.parse_args()
+    if args.source == "etf" and args.skip_etf_research:
+        parser.error("--source etf cannot be combined with --skip-etf-research")
 
     # Status only mode
     if args.status:
         print_data_status()
         return
+
+    if args.source in {"all", "etf"} and not args.skip_etf_research:
+        from simtradedata.etf_research import date_range, parse_symbols
+        try:
+            args.etf_start_date, _ = date_range(args.etf_start_date, args.etf_end_date)
+            parse_symbols(args.etf_symbols)
+        except (ValueError, TypeError) as error:
+            parser.error(str(error))
 
     print("=" * 70)
     print("SimTradeData Unified Download")
@@ -363,6 +392,13 @@ Examples:
     if args.source in ["baostock", "all"]:
         if not run_baostock_download(valuation_only=not args.baostock_full):
             baostock_failed = True
+
+    if args.source in ["etf", "all"] and not args.skip_etf_research:
+        if not run_etf_research(args):
+            if args.source == "etf":
+                success = False
+            else:
+                degraded.append("etf research")
 
     # Only a failed primary source is fatal. When TDX supplied OHLCV, the
     # Mootdx extras and BaoStock enrichments are degraded-but-publishable:

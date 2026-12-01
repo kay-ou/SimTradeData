@@ -24,6 +24,7 @@ def setup_download(monkeypatch, args, tdx_ok=True):
         "run_baostock_download",
         lambda **kwargs: calls.append("baostock") or True,
     )
+    monkeypatch.setattr(download, "run_etf_research", lambda args: calls.append("etf") or True)
     return calls
 
 
@@ -34,6 +35,7 @@ def test_default_download_uses_tdx_and_mootdx_only_for_extras(monkeypatch):
     assert calls[1][0] == "mootdx"
     assert calls[1][1]["skip_ohlcv"] is True
     assert calls[2] == "baostock"
+    assert calls[3] == "etf"
 
 
 def test_failed_primary_does_not_enable_mootdx_daily_fallback(monkeypatch):
@@ -60,3 +62,99 @@ def test_local_tdx_source_does_not_trigger_network_package_download(monkeypatch)
     assert calls[0] == ("import", "snapshot.zip")
     assert "tdx" not in calls
     assert calls[1][1]["skip_ohlcv"] is True
+
+
+def test_etf_only_and_skip_flags(monkeypatch):
+    calls = setup_download(monkeypatch, ["--source", "etf"])
+    download.main()
+    assert calls == ["etf"]
+    calls = setup_download(monkeypatch, ["--skip-etf-research"])
+    download.main()
+    assert "etf" not in calls
+    assert calls[0] == "tdx"
+    assert calls[1][0] == "mootdx"
+    assert calls[2] == "baostock"
+
+
+def test_etf_only_failure_is_reported(monkeypatch):
+    setup_download(monkeypatch, ["--source", "etf"])
+    monkeypatch.setattr(download, "run_etf_research", lambda args: False)
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code == 1
+
+
+def test_etf_only_skip_conflict_is_rejected_before_download(monkeypatch):
+    calls = setup_download(monkeypatch, ["--source", "etf", "--skip-etf-research"])
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("dates", [["--etf-start-date", "2020-01-01", "--etf-end-date", "2019-12-31"], ["--etf-start-date", "invalid"], ["--etf-end-date", "2999-01-01"], ["--etf-start-date", "NaT"], ["--etf-end-date", ""], ["--etf-end-date", " "]])
+def test_invalid_etf_dates_are_rejected_before_primary_downloads(monkeypatch, dates):
+    calls = setup_download(monkeypatch, dates)
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("end", [None, "2026-11-27"])
+def test_etf_default_cutoff_is_resolved_when_its_stage_starts(tmp_path, monkeypatch, end):
+    import pandas as pd
+    from simtradedata import etf_research as research
+
+    runner = download.run_etf_research
+    calls = setup_download(monkeypatch, [] if end is None else ["--etf-end-date", end])
+    monkeypatch.setattr(download, "run_etf_research", runner)
+    monkeypatch.setattr(download, "DEFAULT_DB_PATH", str(tmp_path / "cn.duckdb"))
+    cutoff = [pd.Timestamp("2026-11-27")]
+    monkeypatch.setattr(research, "default_end_date", lambda: cutoff[0])
+
+    def primary():
+        cutoff[0] = pd.Timestamp("2026-11-30")
+        calls.append("tdx")
+        return True
+
+    monkeypatch.setattr(download, "run_tdx_download_and_import", primary)
+    observed = []
+
+    def update(directory, symbols, start, requested_end, force):
+        observed.append((requested_end, str(research.date_range(start, requested_end)[1].date())))
+        return {"failed_units": []}
+
+    monkeypatch.setattr(research, "update", update)
+    download.main()
+    assert observed == [(end, end or "2026-11-30")]
+
+
+@pytest.mark.parametrize("symbols", ["", " ", "513100.SS,", "600000.SS", "../../invalid"])
+def test_invalid_etf_symbols_fail_before_primary_downloads(monkeypatch, symbols):
+    calls = setup_download(monkeypatch, ["--etf-symbols", symbols])
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("source", ["all", "etf"])
+def test_research_lock_contention_preserves_download_dispatch(tmp_path, monkeypatch, source, capsys):
+    from simtradedata.utils.process_lock import ProcessLock
+
+    real_runner = download.run_etf_research
+    calls = setup_download(monkeypatch, ["--source", source])
+    monkeypatch.setattr(download, "run_etf_research", real_runner)
+    monkeypatch.setattr(download, "DEFAULT_DB_PATH", str(tmp_path / "cn.duckdb"))
+    with ProcessLock(str(tmp_path / ".etf-research.lock")):
+        if source == "all":
+            download.main()
+            assert "degraded data sources: etf research" in capsys.readouterr().out
+            assert calls[0] == "tdx"
+            assert calls[1][0] == "mootdx"
+            assert calls[2] == "baostock"
+        else:
+            with pytest.raises(SystemExit) as error:
+                download.main()
+            assert error.value.code == 1

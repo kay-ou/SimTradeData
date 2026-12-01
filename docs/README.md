@@ -25,6 +25,7 @@
 - [QStock接口参考](reference/qstock_api/QStock_API_Reference.md)
 - [原始PTrade需求](archive/requirements/PTrade_API_Requirements_Final.md)
 - [ETF历史核验记录（2026-11-22）](archive/reports/ETF_HISTORY_20261122.md)
+- [ETF集成审查与清理记录（2026-11-28）](archive/reports/ETF_INTEGRATION_REVIEW_20261128.md)
 - [systemd部署模板](../ops/systemd/README.md)
 
 同一主题维护一份详细说明；三种语言的首页只保留上手入口，避免重复命令和覆盖承诺。

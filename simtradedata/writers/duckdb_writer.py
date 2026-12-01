@@ -1607,6 +1607,9 @@ class DuckDBWriter:
             if progress_callback:
                 progress_callback('metadata', 5)
 
+            if market == "cn":
+                from simtradedata.etf_research import export as export_etf_research
+                export_etf_research(self.db_path.parent, output_path)
             self._write_manifest(output_path, market=market)
 
             logger.info(f"Export complete: {output_path}")

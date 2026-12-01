@@ -88,6 +88,8 @@ def export_bundle(data_dir, market):
         counts['etfs'] = sum(is_exchange_etf(path.stem) for path in (stage / 'stocks').glob('*.parquet'))
         counts['stocks'] -= counts['etfs']
         counts['etf_pcf'] = 0
+        research_manifest = stage / 'etf_research' / 'manifest.json'
+        counts['etf_research'] = len(json.loads(research_manifest.read_text())['datasets']) if research_manifest.exists() else 0
         if market == 'cn':
             for path in (Path(data_dir) / 'etf_pcf').glob('*/*.parquet'):
                 read_pcf_archive(path, path.parent.name, path.stem)

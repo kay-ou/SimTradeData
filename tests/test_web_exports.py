@@ -87,6 +87,21 @@ def test_export_status_without_database_does_not_create_one(tmp_path):
     assert not (tmp_path / 'cn.duckdb').exists()
 
 
+def test_full_export_includes_etf_research_files_and_manifest(tmp_path, monkeypatch):
+    from tests.test_etf_research import fake_sources
+    from simtradedata.etf_research import update
+    source(tmp_path)
+    fake_sources(monkeypatch)
+    update(tmp_path, ['159919.SZ'], end='2026-11-20')
+    result = export_bundle(tmp_path, 'cn')
+    assert result['files']['etf_research'] == 6
+    with tarfile.open(tmp_path / 'export/simtradedata-cn.tar.gz') as archive:
+        assert {'etf_research/nav/159919.SZ.parquet', 'etf_research/fx/usd_cny.parquet',
+                'etf_research/manifest.json'} <= set(archive.getnames())
+        manifest = json.load(archive.extractfile('etf_research/manifest.json'))
+        assert manifest['format'] == 'simtrade-etf-research-v1'
+
+
 def test_yahoo_missing_amount_stays_unknown_in_us_export(tmp_path, monkeypatch):
     from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
     frame = pd.DataFrame({'Open':[10.], 'High':[11.], 'Low':[9.], 'Close':[10.5], 'Volume':[1000]},

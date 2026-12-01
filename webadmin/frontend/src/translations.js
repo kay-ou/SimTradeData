@@ -1,4 +1,9 @@
 export default {
+  "更新ETF补充资料": ["Updating ETF supplementary data", "ETF-Zusatzdaten aktualisieren"],
+  "ETF补充数据 {0}/{1}：{2}": ["ETF supplementary data {0}/{1}: {2}", "ETF-Zusatzdaten {0}/{1}: {2}"],
+  "汇率公布归档 {0}/{1}": ["H10 release archives {0}/{1}", "H10-Veröffentlichungsarchive {0}/{1}"],
+  "ETF补充资料更新结果": ["ETF supplementary update result", "Ergebnis der ETF-Zusatzdatenaktualisierung"],
+  "ETF补充资料：写入 / 刷新 {0} 条，跳过 {1} 个已刷新单元，失败 {2} 个单元。": ["ETF supplementary data: {0} records written/refreshed, {1} current units skipped, {2} units failed.", "ETF-Zusatzdaten: {0} Datensätze gespeichert/aktualisiert, {1} aktuelle Einheiten übersprungen, {2} Einheiten fehlgeschlagen."],
   "准备回测数据": ["Prepare backtest data", "Backtestdaten vorbereiten"],
   "更新完成后，生成并下载下方的数据包。": [" Then generate and download the package below.", " Danach das Datenpaket unten erstellen und herunterladen."],
   "沪深股票与ETF": ["Shanghai/Shenzhen stocks and ETFs", "Shanghai-/Shenzhen-Aktien und ETFs"],

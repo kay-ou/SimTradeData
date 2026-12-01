@@ -28,6 +28,8 @@ npm run ui -- --port 8767
 
 Click **Update backtesting data** to update stocks and ETFs together. Valid existing records are skipped; the UI shows live progress, cancellation and retries. Stock and ETF statistics are separate. Quarterly financials and ETF PCF appear under **Other data**.
 
+Updates also refresh ETF NAV, historical share totals, reference indexes and publication-dated FX data into `data/etf_research/`. Full exports include these supplementary files and their provenance. The scope is the local ETF universe after price updates; four core ETFs are used only if that pool is still empty. Unavailable publication times are kept unknown.
+
 The default database is `data/cn.duckdb`; use `--data-dir /path/to/data` for another directory. Completion is checked against stored data; download task history is not persisted. Startup installs frontend dependencies and builds only when needed; uv synchronizes Python dependencies. The first available port from 8765 is selected automatically; use the URL printed in the terminal. Switch Chinese, English or German in the header; the browser language is used initially and your manual choice is remembered.
 
 After updating, use **Export backtest data** to generate and download CN or US Parquet packages for SimTradeLab / SimTradeDesk. Complete securities are skipped during smart updates; recent sessions can use small official daily packages instead of the historical ZIP. US downloads still use the CLI. See the [UI guide](docs/WEB_DATA_ADMIN.md) (Chinese).

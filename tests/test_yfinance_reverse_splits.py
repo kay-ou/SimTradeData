@@ -76,6 +76,62 @@ def test_metadata_accepts_actual_millisecond_first_trade_field(monkeypatch):
     assert metadata["listed_date"] == "2021-04-28"
 
 
+def test_unusable_quotes_are_reported_and_do_not_become_execution_bars(monkeypatch):
+    dates = pd.date_range("2026-01-05", periods=3)
+    raw = pd.DataFrame({"Open": [100., 105., 0.], "High": [101., 101., 100.],
+                        "Low": [99., 99., 0.], "Close": [100., 100., 100.],
+                        "Volume": [10., 10., 0.], "Stock Splits": 0.}, index=dates)
+    monkeypatch.setattr("yfinance.download", lambda **kwargs: raw)
+    frames, _ = YFinanceFetcher(rate_limit=0).fetch_batch_ohlcv(["TEST.US"], "2026-01-05", "2026-01-08")
+    assert frames["TEST.US"].index.tolist() == [dates[0]]
+    assert frames["TEST.US"].attrs["source_invalid_dates"] == ["2026-01-06", "2026-01-07"]
+
+
+def test_split_on_rejected_quote_still_clears_next_preclose(monkeypatch):
+    dates = pd.date_range("2026-01-05", periods=3)
+    raw = pd.DataFrame({"Open": [25., 26., 25.], "High": 25., "Low": 25., "Close": 25.,
+                        "Volume": 40., "Stock Splits": [0., 4., 0.]}, index=dates)
+    monkeypatch.setattr("yfinance.download", lambda **kwargs: raw)
+    frames, _ = YFinanceFetcher(rate_limit=0).fetch_batch_ohlcv(["TEST.US"], "2026-01-05", "2026-01-08")
+    frame = frames["TEST.US"]
+    assert frame.index.tolist() == [dates[0], dates[2]]
+    assert pd.isna(frame.preclose.iloc[1])
+
+
+def test_event_only_row_still_rebases_earlier_prices(monkeypatch):
+    dates = pd.date_range("2026-01-05", periods=3)
+    raw = pd.DataFrame({"Open": [25., None, 25.], "High": [25., None, 25.],
+                        "Low": [25., None, 25.], "Close": [25., None, 25.],
+                        "Volume": [40., 0., 40.], "Stock Splits": [0., 4., 0.]}, index=dates)
+    monkeypatch.setattr("yfinance.download", lambda **kwargs: raw)
+    frames, _ = YFinanceFetcher(rate_limit=0).fetch_batch_ohlcv(["TEST.US"], "2026-01-05", "2026-01-08")
+    frame = frames["TEST.US"]
+    assert frame.close.tolist() == [100., 25.]
+    assert frame.volume.tolist() == [10., 40.]
+    assert pd.isna(frame.preclose.iloc[1])
+    assert frame.attrs["source_actions"] == [{"date": "2026-01-06", "split": 4., "dividend": 0.}]
+    assert frame.attrs["source_invalid_dates"] == []
+
+
+@pytest.mark.parametrize("export_method", ["full", "delta"])
+def test_cash_after_split_during_gap_uses_the_correct_share_unit(tmp_path, export_method):
+    dates = pd.to_datetime(["2026-01-05", "2026-01-08"])
+    output = tmp_path / "stocks"
+    output.mkdir()
+    with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"open": [100., 24.], "close": [100., 24.],
+            "high": [100., 24.], "low": [100., 24.], "volume": [10., 40.]}, index=dates))
+        writer.write_exrights("TEST.US", pd.DataFrame({"date": pd.to_datetime(["2026-01-06", "2026-01-07"]),
+            "allotted_ps": [3., 0.], "bonus_ps": [0., 1.]}))
+        writer.write_trade_days(pd.DataFrame({"date": pd.date_range(dates[0], dates[1])}))
+        if export_method == "full":
+            writer._export_stocks_batch(output, market="us")
+        else:
+            writer._export_delta_stocks_table(output, "2026-01-05", "2026-01-08", market="us")
+    result = pd.read_parquet(output / "TEST.US.parquet")
+    assert result.preclose.iloc[-1] == pytest.approx(24.)
+
+
 @pytest.mark.parametrize("ratio,price", [(4.0,25.0),(.25,100.0)])
 @pytest.mark.parametrize("export_method", ["full","delta"])
 def test_event_preclose_is_derived_in_both_exports(tmp_path, monkeypatch, ratio, price, export_method):

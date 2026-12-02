@@ -128,7 +128,40 @@ _FUNDAMENTAL_EXPORT_EXTRA_SQL = ",\n                ".join(_FUNDAMENTAL_EXTRA_CO
 _TOTAL_SHARES_SQL = "COALESCE(v.total_shares, f.total_shares)"
 
 
-def _valuation_enrich_select() -> str:
+def _fundamental_ttm_sql(field: str, market: str) -> str:
+    if market == "us":
+        # A mean of quarterly margins is not a weighted, full-year margin.
+        return f"{field}_ttm"
+    return f"AVG({field}) OVER (PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)"
+
+
+def _us_history_filter(symbol: str, date: str) -> str:
+    """Keep backtest exports after unverified combined cash/share adjustments."""
+    return f"""AND {date} > COALESCE((SELECT MAX(a.date) FROM exrights a
+        WHERE a.symbol={symbol} AND a.allotted_ps!=0 AND a.bonus_ps!=0
+        AND a.date<=(SELECT MAX(q.date) FROM stocks q WHERE q.symbol={symbol})), DATE '1900-01-01')"""
+
+
+def _stock_adjustment_ctes() -> str:
+    # Cash deductions after an earlier split are in the new share unit.
+    # Convert each deduction to the last traded share unit before aggregating.
+    return """adj_events AS (
+        SELECT wl.symbol,wl.date,
+            COALESCE(ex.bonus_ps,0)-COALESCE(ex.rationed_px,0)*COALESCE(ex.rationed_ps,0) deduction,
+            1+COALESCE(ex.allotted_ps,0)+COALESCE(ex.rationed_ps,0) divisor,
+            EXP(COALESCE(SUM(LN(1+COALESCE(ex.allotted_ps,0)+COALESCE(ex.rationed_ps,0))) OVER (
+                PARTITION BY wl.symbol,wl.date ORDER BY ex.date
+                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0)) prior_divisor
+        FROM with_lag wl JOIN exrights ex ON ex.symbol=wl.symbol
+            AND ex.date>wl.last_active_date AND ex.date<=wl.date
+    ), adj AS (
+        SELECT symbol,date,SUM(deduction*prior_divisor) total_deduction,
+            EXP(SUM(LN(divisor))) total_divisor,COUNT(*) event_count
+        FROM adj_events GROUP BY symbol,date
+    )"""
+
+
+def _valuation_enrich_select(market: str = "cn") -> str:
     """估值导出列清单。
 
     redis_only 开关开启时（客户云部署，与 SIMTRADE_REDIS_AUTHORITATIVE
@@ -140,10 +173,13 @@ def _valuation_enrich_select() -> str:
     def pick(value: str, fallback: str) -> str:
         return value if redis_only else f"COALESCE({value}, {fallback})"
 
+    roe_ttm = "v.roe_ttm" if market == "us" else pick("v.roe_ttm", "f.roe_ttm")
+    roa_ttm = "v.roa_ttm" if market == "us" else pick("v.roa_ttm", "f.roa_ttm")
+
     return f"""
     v.pe_ttm, v.pb, v.ps_ttm, v.pcf,
-    {pick("v.roe", "f.roe")} AS roe, f.roe_ttm,
-    {pick("v.roa", "f.roa")} AS roa, f.roa_ttm,
+    {pick("v.roe", "f.roe")} AS roe, {roe_ttm} AS roe_ttm,
+    {pick("v.roa", "f.roa")} AS roa, {roa_ttm} AS roa_ttm,
     {pick("v.naps", "CASE WHEN v.pb > 0 THEN ROUND(s.close / v.pb, 4) ELSE NULL END")} AS naps,
     {_TOTAL_SHARES_SQL} AS total_shares,
     {pick("v.a_floats", "v.float_value / s.close")} AS a_floats,
@@ -953,6 +989,8 @@ class DuckDBWriter:
         """Write valuation data with upsert"""
         if df.empty:
             return 0
+        if symbol.endswith(".US") and df.attrs.get("publication_times_verified") is False:
+            raise DataQualityError(f"{symbol}: Historical valuation publication dates are unverified")
 
         df = df.copy()
         df["symbol"] = symbol
@@ -1037,6 +1075,12 @@ class DuckDBWriter:
             df["publ_date"] = publ_dt.dt.strftime("%Y%m%d").where(
                 publ_dt.notna(), None
             )
+        if symbol.endswith(".US"):
+            if ("publ_date" not in df or df["publ_date"].isna().any()
+                    or df.attrs.get("publication_times_verified") is False):
+                raise DataQualityError(f"{symbol}: US fundamentals require verified publication dates")
+            if (pd.to_datetime(df["publ_date"]).dt.date < df["date"]).any():
+                raise DataQualityError(f"{symbol}: Financial publication precedes its reporting period")
 
         columns = _FUNDAMENTAL_WRITE_COLUMNS
         available = [c for c in columns if c in df.columns]
@@ -1569,7 +1613,8 @@ class DuckDBWriter:
 
         try:
             # Compute derived fields before export
-            self.compute_derived_fundamentals()
+            if market == "cn":
+                self.compute_derived_fundamentals()
 
             # Clean output directory to avoid mixing data from different markets
             if output_path.exists():
@@ -1637,6 +1682,20 @@ class DuckDBWriter:
                 f"base_version ({base_version})"
             )
 
+        if market == "us":
+            # A merge-only delta cannot remove history excluded by a new cutoff.
+            cutoff = self.conn.execute("""
+                SELECT a.symbol, MAX(a.date) FROM exrights a
+                WHERE a.allotted_ps!=0 AND a.bonus_ps!=0 AND a.date>?::DATE
+                  AND a.date<=(SELECT MAX(s.date) FROM stocks s WHERE s.symbol=a.symbol)
+                GROUP BY a.symbol ORDER BY a.symbol LIMIT 1
+            """, [base_version]).fetchone()
+            if cutoff:
+                raise ValueError(
+                    f"US history cutoff advanced to {cutoff[1]} for {cutoff[0]}; "
+                    "a new full baseline is required before delta export"
+                )
+
         self._restore_legacy_roa("")
 
         if output_path.exists():
@@ -1661,7 +1720,8 @@ class DuckDBWriter:
             ) changed
             ORDER BY symbol
         """, [target_version, base_version, base_version, base_version, target_version]).fetchall()]
-        self.compute_derived_fundamentals(symbols=fund_symbols or None)
+        if market == "cn":
+            self.compute_derived_fundamentals(symbols=fund_symbols or None)
 
         tables = ["stocks", "valuation", "fundamentals", "exrights"]
         changed_tables = []
@@ -1931,6 +1991,10 @@ class DuckDBWriter:
             high_limit_sql = f"CASE WHEN regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}') THEN (SELECT s.high_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date) ELSE COALESCE((SELECT s.high_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date), {high_value}) END AS high_limit"
             low_limit_sql = f"CASE WHEN regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}') THEN (SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date) ELSE COALESCE((SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date), {low_value}) END AS low_limit"
 
+        history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
+        price_available = "s.symbol IS NOT NULL" if market == "us" else "s.volume > 0"
+        reference_date = "CASE WHEN source_quote THEN date END" if market == "us" else "CASE WHEN volume > 0 THEN date END"
+        reference_quote = "wl.source_quote" if market == "us" else "wl.volume > 0"
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_stocks_export AS
             WITH trade_cal AS (
@@ -1951,17 +2015,19 @@ class DuckDBWriter:
                 SELECT
                     ls.symbol,
                     tc.date,
-                    CASE WHEN s.volume > 0 THEN s.open END AS open,
-                    CASE WHEN s.volume > 0 THEN s.close END AS close,
-                    CASE WHEN s.volume > 0 THEN s.high END AS high,
-                    CASE WHEN s.volume > 0 THEN s.low END AS low,
-                    CASE WHEN s.volume > 0 THEN s.preclose END AS preclose,
+                    CASE WHEN {price_available} THEN s.open END AS open,
+                    CASE WHEN {price_available} THEN s.close END AS close,
+                    CASE WHEN {price_available} THEN s.high END AS high,
+                    CASE WHEN {price_available} THEN s.low END AS low,
+                    CASE WHEN {price_available} THEN s.preclose END AS preclose,
+                    s.symbol IS NOT NULL AS source_quote,
                     COALESCE(s.volume, 0) AS volume,
                     CASE WHEN s.symbol IS NULL THEN 0.0 ELSE s.money END AS money
                 FROM lifespans ls
                 CROSS JOIN trade_cal tc
                 LEFT JOIN stocks s ON s.symbol = ls.symbol AND s.date = tc.date
                 WHERE tc.date >= ls.first_date AND tc.date <= ls.last_date
+                  {history_filter}
                   AND (s.symbol IS NOT NULL OR EXISTS (
                       SELECT 1 FROM stock_status h WHERE h.status_type='HALT'
                       AND coalesce(TRY_CAST(h.date AS DATE),try_strptime(h.date,'%Y%m%d')::DATE)=tc.date
@@ -1974,7 +2040,7 @@ class DuckDBWriter:
                     COALESCE(close, last_value(close IGNORE NULLS) OVER w) AS close,
                     COALESCE(high, last_value(close IGNORE NULLS) OVER w) AS high,
                     COALESCE(low, last_value(close IGNORE NULLS) OVER w) AS low,
-                    preclose, volume, money
+                    preclose, volume, money, source_quote
                 FROM joined
                 WINDOW w AS (
                     PARTITION BY symbol ORDER BY date
@@ -1986,29 +2052,15 @@ class DuckDBWriter:
                     symbol, date,
                     open, close, high, low,
                     LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS lag_close,
-                    last_value(CASE WHEN volume > 0 THEN date END IGNORE NULLS) OVER (
+                    last_value({reference_date} IGNORE NULLS) OVER (
                         PARTITION BY symbol ORDER BY date
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                     ) AS last_active_date,
                     preclose AS stored_preclose,
-                    volume, money
+                    volume, money, source_quote
                 FROM gap_filled
             ),
-            adj AS (
-                SELECT
-                    wl.symbol, wl.date,
-                    SUM(COALESCE(ex.bonus_ps, 0)
-                        - COALESCE(ex.rationed_px, 0) * COALESCE(ex.rationed_ps, 0)
-                    ) AS total_deduction,
-                    EXP(SUM(LN(
-                        1 + COALESCE(ex.allotted_ps, 0) + COALESCE(ex.rationed_ps, 0)
-                    ))) AS total_divisor,
-                    COUNT(ex.date) AS event_count
-                FROM with_lag wl
-                INNER JOIN exrights ex ON ex.symbol = wl.symbol
-                    AND ex.date > wl.last_active_date AND ex.date <= wl.date
-                GROUP BY wl.symbol, wl.date
-            ),
+            {_stock_adjustment_ctes()},
             filled AS (
                 SELECT
                     wl.symbol,
@@ -2017,7 +2069,7 @@ class DuckDBWriter:
                     CASE
                         WHEN wl.stored_preclose > 0 AND isfinite(wl.stored_preclose) THEN wl.stored_preclose
                         WHEN adj.event_count > 0 AND wl.lag_close IS NOT NULL
-                             AND wl.volume > 0 THEN
+                             AND {reference_quote} THEN
                             ROUND(
                                 (wl.lag_close - adj.total_deduction)
                                 / adj.total_divisor,
@@ -2061,7 +2113,7 @@ class DuckDBWriter:
             )
         cn_filter = (
             f"AND {self._cn_stock_filter_sql('fundamentals.symbol')}"
-            if market == "cn" else ""
+            if market == "cn" else "AND coalesce(TRY_CAST(publ_date AS DATE),try_strptime(publ_date,'%Y%m%d')::DATE) IS NOT NULL"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_fundamentals_export AS
@@ -2074,13 +2126,9 @@ class DuckDBWriter:
                 operating_revenue_grow_rate, net_profit_grow_rate,
                 basic_eps_yoy, np_parent_company_yoy,
                 net_profit_ratio,
-                AVG(net_profit_ratio) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) AS net_profit_ratio_ttm,
+                {_fundamental_ttm_sql('net_profit_ratio', market)} AS net_profit_ratio_ttm,
                 gross_income_ratio,
-                AVG(gross_income_ratio) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) AS gross_income_ratio_ttm,
+                {_fundamental_ttm_sql('gross_income_ratio', market)} AS gross_income_ratio_ttm,
                 roa, roa_ttm,
                 roe, roe_ttm,
                 total_asset_grow_rate, total_asset_turnover_rate,
@@ -2116,6 +2164,8 @@ class DuckDBWriter:
             f"AND {self._cn_stock_filter_sql('v.symbol')}"
             if market == "cn" else ""
         )
+        publication_filter = "AND coalesce(TRY_CAST(f2.publ_date AS DATE),try_strptime(f2.publ_date,'%Y%m%d')::DATE) <= v.date" if market == "us" else ""
+        history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_valuation_export AS
             WITH changed_val_symbols AS (
@@ -2124,7 +2174,7 @@ class DuckDBWriter:
             SELECT
                 v.symbol,
                 v.date::TIMESTAMP_NS AS date,
-                {_valuation_enrich_select()}
+                {_valuation_enrich_select(market)}
             FROM valuation v
             ASOF JOIN (SELECT symbol, date, close FROM stocks) s
                 ON v.symbol = s.symbol AND v.date >= s.date
@@ -2132,10 +2182,12 @@ class DuckDBWriter:
                 SELECT total_shares, a_floats, roe, roe_ttm, roa, roa_ttm
                 FROM fundamentals f2
                 WHERE f2.symbol = v.symbol AND f2.date <= v.date
+                {publication_filter}
                 ORDER BY f2.date DESC LIMIT 1
             ) f ON TRUE
             WHERE v.symbol IN (SELECT symbol FROM changed_val_symbols)
             {cn_filter}
+            {history_filter}
         """, changed_params)
         try:
             return self._copy_delta_symbol_temp_table(
@@ -2153,6 +2205,7 @@ class DuckDBWriter:
     ) -> tuple[int, list[str]]:
 
         cn_filter = f"AND {self._cn_stock_filter_sql('exrights.symbol')}" if market == "cn" else ""
+        history_filter = _us_history_filter("exrights.symbol", "exrights.date") if market == "us" else ""
         symbols = [r[0] for r in self.conn.execute(f"""
             SELECT DISTINCT symbol FROM (
                 SELECT symbol
@@ -2185,6 +2238,7 @@ class DuckDBWriter:
                    exer_forward_a, exer_forward_b, exer_backward_a, exer_backward_b
             FROM exrights
             WHERE symbol IN ({symbols_sql}) {cn_filter}
+            {history_filter}
             ORDER BY symbol, date
         """).fetchdf()
 
@@ -2406,7 +2460,7 @@ class DuckDBWriter:
         market_filter = (
             f"WHERE {self._cn_stock_filter_sql('e.symbol')}"
             if market == "cn"
-            else ""
+            else "WHERE TRUE " + (_us_history_filter("e.symbol", "e.date") if market == "us" else "")
         )
         df_all = self.conn.execute(f"""
             SELECT e.symbol, e.date::TIMESTAMP_NS AS date,
@@ -2439,7 +2493,7 @@ class DuckDBWriter:
         market_filter = (
             f"WHERE {self._cn_stock_filter_sql('f.symbol')}"
             if market == "cn"
-            else ""
+            else "WHERE coalesce(TRY_CAST(f.publ_date AS DATE),try_strptime(f.publ_date,'%Y%m%d')::DATE) IS NOT NULL"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _fundamentals_export AS
@@ -2449,13 +2503,9 @@ class DuckDBWriter:
                 operating_revenue_grow_rate, net_profit_grow_rate,
                 basic_eps_yoy, np_parent_company_yoy,
                 net_profit_ratio,
-                AVG(net_profit_ratio) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) AS net_profit_ratio_ttm,
+                {_fundamental_ttm_sql('net_profit_ratio', market)} AS net_profit_ratio_ttm,
                 gross_income_ratio,
-                AVG(gross_income_ratio) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) AS gross_income_ratio_ttm,
+                {_fundamental_ttm_sql('gross_income_ratio', market)} AS gross_income_ratio_ttm,
                 roa, roa_ttm,
                 roe, roe_ttm,
                 total_asset_grow_rate, total_asset_turnover_rate,
@@ -2501,6 +2551,8 @@ class DuckDBWriter:
         ).fetchall()]
 
         chunk_size = 200
+        publication_filter = "AND coalesce(TRY_CAST(f2.publ_date AS DATE),try_strptime(f2.publ_date,'%Y%m%d')::DATE) <= v.date" if market == "us" else ""
+        history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
         exported_count = 0
         for offset in range(0, len(symbols), chunk_size):
             chunk = symbols[offset:offset + chunk_size]
@@ -2511,7 +2563,7 @@ class DuckDBWriter:
                 SELECT
                     v.symbol,
                     v.date::TIMESTAMP_NS AS date,
-                    {_valuation_enrich_select()}
+                    {_valuation_enrich_select(market)}
                 FROM valuation v
                 ASOF JOIN (SELECT symbol, date, close FROM stocks WHERE symbol IN ({symbol_list})) s
                     ON v.symbol = s.symbol AND v.date >= s.date
@@ -2519,9 +2571,11 @@ class DuckDBWriter:
                     SELECT total_shares, a_floats, roe, roe_ttm, roa, roa_ttm
                     FROM fundamentals f2
                     WHERE f2.symbol = v.symbol AND f2.date <= v.date
+                    {publication_filter}
                     ORDER BY f2.date DESC LIMIT 1
                 ) f ON TRUE
                 WHERE v.symbol IN ({symbol_list})
+                {history_filter}
             """)
 
             export_symbols = [r[0] for r in self.conn.execute(
@@ -2569,6 +2623,10 @@ class DuckDBWriter:
         """)
 
         batch_size = 250
+        history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
+        price_available = "s.symbol IS NOT NULL" if market == "us" else "s.volume > 0"
+        reference_date = "CASE WHEN source_quote THEN date END" if market == "us" else "CASE WHEN volume > 0 THEN date END"
+        reference_quote = "wl.source_quote" if market == "us" else "wl.volume > 0"
         total_batches = (len(symbols) + batch_size - 1) // batch_size
         for offset in range(0, len(symbols), batch_size):
             batch = symbols[offset:offset + batch_size]
@@ -2590,22 +2648,21 @@ class DuckDBWriter:
                     SELECT
                         ls.symbol,
                         tc.date,
-                        -- NULL out OHLC when volume=0 (suspended).
-                        -- This prevents mootdx's ex-rights adjusted prices
-                        -- from replacing the last traded price during suspension.
-                        CASE WHEN s.volume > 0 THEN s.open END AS open,
-                        CASE WHEN s.volume > 0 THEN s.close END AS close,
-                        CASE WHEN s.volume > 0 THEN s.high END AS high,
-                        CASE WHEN s.volume > 0 THEN s.low END AS low,
-                        -- Keep preclose only on trading days; during suspension
-                        -- it will be recomputed as LAG(close) in the final step.
-                        CASE WHEN s.volume > 0 THEN s.preclose END AS preclose,
+                        -- CN suspended quotes may contain mootdx adjusted prices.
+                        -- US zero-volume source quotes still carry valid prices.
+                        CASE WHEN {price_available} THEN s.open END AS open,
+                        CASE WHEN {price_available} THEN s.close END AS close,
+                        CASE WHEN {price_available} THEN s.high END AS high,
+                        CASE WHEN {price_available} THEN s.low END AS low,
+                        CASE WHEN {price_available} THEN s.preclose END AS preclose,
+                        s.symbol IS NOT NULL AS source_quote,
                         COALESCE(s.volume, 0) AS volume,
                         CASE WHEN s.symbol IS NULL THEN 0.0 ELSE s.money END AS money
                     FROM lifespans ls
                     CROSS JOIN _trade_cal tc
                     LEFT JOIN stocks s ON s.symbol = ls.symbol AND s.date = tc.date
                     WHERE tc.date >= ls.first_date AND tc.date <= ls.last_date
+                      {history_filter}
                       AND (s.symbol IS NOT NULL OR EXISTS (
                           SELECT 1 FROM stock_status h WHERE h.status_type='HALT'
                           AND coalesce(TRY_CAST(h.date AS DATE),try_strptime(h.date,'%Y%m%d')::DATE)=tc.date
@@ -2618,7 +2675,7 @@ class DuckDBWriter:
                         COALESCE(close, last_value(close IGNORE NULLS) OVER w) AS close,
                         COALESCE(high, last_value(close IGNORE NULLS) OVER w) AS high,
                         COALESCE(low, last_value(close IGNORE NULLS) OVER w) AS low,
-                        preclose, volume, money
+                        preclose, volume, money, source_quote
                     FROM joined
                     WINDOW w AS (PARTITION BY symbol ORDER BY date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
                 ),
@@ -2627,33 +2684,17 @@ class DuckDBWriter:
                         symbol, date,
                         open, close, high, low,
                         LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS lag_close,
-                        -- Use last ACTIVE trading date (not gap-filled date) for exrights range check.
-                        -- During suspension, lag_date would be yesterday (gap-filled),
-                        -- but we need the last real trading day to catch exrights events
-                        -- that occurred during the suspension period.
-                        last_value(CASE WHEN volume > 0 THEN date END IGNORE NULLS) OVER (
+                        -- CN uses the last active date across suspensions;
+                        -- US uses the last retained source quote, including zero volume.
+                        last_value({reference_date} IGNORE NULLS) OVER (
                             PARTITION BY symbol ORDER BY date
                             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                         ) AS last_active_date,
                         preclose AS stored_preclose,
-                        volume, money
+                        volume, money, source_quote
                     FROM gap_filled
                 ),
-                adj AS (
-                    SELECT
-                        wl.symbol, wl.date,
-                        SUM(COALESCE(ex.bonus_ps, 0)
-                            - COALESCE(ex.rationed_px, 0) * COALESCE(ex.rationed_ps, 0)
-                        ) AS total_deduction,
-                        EXP(SUM(LN(
-                            1 + COALESCE(ex.allotted_ps, 0) + COALESCE(ex.rationed_ps, 0)
-                        ))) AS total_divisor,
-                        COUNT(ex.date) AS event_count
-                    FROM with_lag wl
-                    INNER JOIN exrights ex ON ex.symbol = wl.symbol
-                        AND ex.date > wl.last_active_date AND ex.date <= wl.date
-                    GROUP BY wl.symbol, wl.date
-                )
+                {_stock_adjustment_ctes()}
                 SELECT
                     wl.symbol,
                     wl.date::TIMESTAMP_NS AS date,
@@ -2661,7 +2702,7 @@ class DuckDBWriter:
                     CASE
                         WHEN wl.stored_preclose > 0 AND isfinite(wl.stored_preclose) THEN wl.stored_preclose
                         WHEN adj.event_count > 0 AND wl.lag_close IS NOT NULL
-                             AND wl.volume > 0 THEN
+                             AND {reference_quote} THEN
                             ROUND(
                                 (wl.lag_close - adj.total_deduction)
                                 / adj.total_divisor,
@@ -2734,6 +2775,10 @@ class DuckDBWriter:
 
     def _export_metadata(self, output_dir: Path, market: str = "cn") -> None:
         """Export metadata tables using DuckDB COPY"""
+
+        financial_sources = self.db_path.parent / "us_financial_sources.json"
+        if market == "us" and financial_sources.exists():
+            (output_dir / "us_financial_sources.json").write_bytes(financial_sources.read_bytes())
 
         # Before exporting stock_metadata, ensure it's populated from stock_pool
         # This ensures all A-shares are included, not just those with downloaded data

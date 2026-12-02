@@ -13,6 +13,7 @@ from urllib.parse import quote, urlencode
 import duckdb
 import pandas as pd
 import requests
+from curl_cffi import requests as browser_requests
 
 from simtradedata.fetchers import etf_research_parsers as parsers
 from simtradedata.resilience.retry import RetryConfig, retry
@@ -31,7 +32,7 @@ def _parser_hash():
 
 def _receipt_covers(receipt, start, end):
     if (
-        receipt.get("status") != "ok"
+        receipt.get("status") not in {"ok", "partial"}
         or not receipt.get("datasets")
         or receipt.get("parser_sha256") != _parser_hash()
         or not receipt.get("checked_start")
@@ -48,9 +49,18 @@ def _receipt_covers(receipt, start, end):
 
 @retry(config=RetryConfig(max_retries=2, base_delay=1))
 def _response(url, post, headers):
-    response = requests.request(
-        "POST" if post else "GET", url, data=post, headers=headers, timeout=(10, 30)
-    )
+    if url.startswith("https://push2his.eastmoney.com/"):
+        try:
+            response = browser_requests.request(
+                "POST" if post else "GET", url, data=post, headers=headers,
+                timeout=(10, 30), impersonate="chrome",
+            )
+        except browser_requests.exceptions.RequestException as error:
+            raise ConnectionError("EastMoney 行情连接失败") from error
+    else:
+        response = requests.request(
+            "POST" if post else "GET", url, data=post, headers=headers, timeout=(10, 30)
+        )
     status = response.status_code
     if status in {429, 500, 502, 503, 504}:
         raise ConnectionError("temporary ETF provider response")
@@ -264,6 +274,8 @@ def pending(data_dir, start, end, symbols=None):
             return True
         for unit in units + REFERENCE_UNITS:
             receipt = manifest["units"].get(unit, {})
+            if receipt.get("status") != "ok":
+                return True
             if not _receipt_covers(receipt, start, end):
                 return True
             if not _local_input_matches(data_dir, unit, receipt):
@@ -388,6 +400,13 @@ def _reports(client, code, cutoff):
             raise ValueError("公告翻页期间清单改变")
         total = payload["TotalCount"]
         if not payload["Data"]:
+            if page == 1 and total == 0 and payload.get("ErrCode") == 0:
+                return pd.DataFrame({
+                    "fund_code": pd.Series(dtype=str), "title": pd.Series(dtype=str),
+                    "publication_date": pd.Series(dtype="datetime64[ns]"),
+                    "notice_id": pd.Series(dtype=str),
+                    "available_at": pd.Series(dtype="datetime64[ns, UTC]"),
+                })
             raise ValueError("公告为空或分页缺失")
         rows.extend(payload["Data"])
         if len(rows) >= total:
@@ -454,7 +473,7 @@ def _fund(client, symbol, cutoff, data_dir):
         profile=profile,
         historical_tracking_changes_verified=False,
     )
-    return [
+    datasets = [
         (f"nav/{symbol}", nav, identity, "公布时点未知；禁止当日净值信号"),
         (
             f"shares/{symbol}",
@@ -476,6 +495,9 @@ def _fund(client, symbol, cutoff, data_dir):
             "同口径估值/执行；不与前复权直接求溢价",
         ),
     ]
+    missing = [key for key, frame, _, _ in datasets if frame.empty]
+    return [(key, frame, {**identity, "missing_datasets": missing}, limitation)
+            for key, frame, identity, limitation in datasets if not frame.empty]
 
 
 def _index(client, unit, cutoff):
@@ -748,6 +770,8 @@ def update(
                         for key in receipt.get("datasets", [])
                     ):
                         skipped += 1
+                        if receipt.get("status") == "partial":
+                            failures.append({"unit": unit, "detail": receipt["detail"]})
                         continue
             except (OSError, ValueError, KeyError):
                 pass
@@ -820,8 +844,9 @@ def update(
                     unit_written += len(frame)
                     keys.append(key)
                 candidate["datasets"].update(records)
+                missing = sorted({key for _, _, identity, _ in datasets for key in identity.get("missing_datasets", [])})
                 candidate["units"][unit] = dict(
-                    status="ok",
+                    status="partial" if missing else "ok",
                     parser_sha256=parser_sha256,
                     checked_at_utc=datetime.now(timezone.utc).isoformat(),
                     checked_start=start,
@@ -829,6 +854,9 @@ def update(
                     datasets=keys,
                     local_input_sha256=client.local_input_sha256,
                 )
+                if missing:
+                    detail = "来源尚无可用记录：" + ", ".join(missing)
+                    candidate["units"][unit].update(detail=detail, missing_datasets=missing)
                 candidate["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
                 candidate["parser_sha256"] = parser_sha256
                 temporary.write_text(json.dumps(candidate, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -837,6 +865,8 @@ def update(
                 for record in records.values():
                     expected_sources.update(record["source_receipts"])
                 written += unit_written
+                if missing:
+                    failures.append({"unit": unit, "detail": detail})
             except Exception as error:
                 detail = str(error)
                 try:

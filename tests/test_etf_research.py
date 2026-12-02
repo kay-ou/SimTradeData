@@ -1162,3 +1162,15 @@ def test_lifecycle_filter_cannot_publish_an_empty_price_series(tmp_path, monkeyp
     result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
     assert result["failed_units"]
     assert not research._manifest(tmp_path / "etf_research")["datasets"]
+def test_browser_transport_uses_consistent_impersonation_headers(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from simtradedata import etf_research
+    response = SimpleNamespace(status_code=200, content=b"{}", raise_for_status=lambda: None)
+    request = Mock(return_value=response)
+    monkeypatch.setattr(etf_research.browser_requests, "request", request)
+    assert etf_research._response.__wrapped__("https://push2his.eastmoney.com/api/qt/stock/kline/get", None,
+        {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com"}) is response
+    assert "User-Agent" not in request.call_args.kwargs["headers"]
+    assert request.call_args.kwargs["impersonate"] == "chrome"
+

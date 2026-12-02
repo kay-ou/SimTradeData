@@ -34,6 +34,34 @@ _FORMS = {"10-K", "10-Q", "10-K/A", "10-Q/A"}
 SEC_USER_AGENT = "SimTradeData/1.2 kayou@duck.com"
 
 
+def _write_json(path, payload):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload))
+    temporary.replace(path)
+
+
+def _cached_payload(path, receipt, url=None):
+    try:
+        meta = json.loads(receipt.read_text())
+        timestamp = pd.Timestamp(meta["retrieved_at_utc"])
+        if pd.isna(timestamp) or timestamp.tzinfo is None:
+            return None
+        age = time.time() - timestamp.timestamp()
+        if not 0 <= age < 21600 or (url is not None and meta["url"] != url):
+            return None
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != meta["sha256"]:
+            return None
+        return json.loads(raw)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _valid_quote(quote, symbol):
+    return (isinstance(quote, dict) and quote.get("symbol") == symbol.removesuffix(".US")
+            and quote.get("quoteType") == "EQUITY" and quote.get("currency") == "USD")
+
+
 class SecFactsFetcher:
     """Fetch and preserve the SEC responses used by the US downloader."""
 
@@ -45,11 +73,9 @@ class SecFactsFetcher:
     def _get(self, url, filename):
         path = self.root / filename
         receipt = path.with_suffix(".receipt.json")
-        if path.exists() and receipt.exists():
-            meta = json.loads(receipt.read_text())
-            if (meta["url"] == url and time.time() - path.stat().st_mtime < 21600
-                    and hashlib.sha256(path.read_bytes()).hexdigest() == meta["sha256"]):
-                return json.loads(path.read_text())
+        cached = _cached_payload(path, receipt, url)
+        if cached is not None:
+            return cached
         time.sleep(0.2)  # Stay below SEC's ten requests/second fair-access limit.
         response = requests.get(url, headers={"User-Agent": SEC_USER_AGENT}, timeout=(10, 60))
         response.raise_for_status()
@@ -57,25 +83,21 @@ class SecFactsFetcher:
         temporary = path.with_suffix(".tmp")
         temporary.write_bytes(response.content)
         temporary.replace(path)
-        receipt.write_text(json.dumps({"url": url, "sha256": hashlib.sha256(response.content).hexdigest(),
-                                       "retrieved_at_utc": pd.Timestamp.now(tz="UTC").isoformat()}))
+        _write_json(receipt, {"url": url, "sha256": hashlib.sha256(response.content).hexdigest(),
+                              "retrieved_at_utc": pd.Timestamp.now(tz="UTC").isoformat()})
         return payload
 
     def cik_for_symbol(self, symbol):
         quote_path = self.root / (symbol + ".quote.json")
         quote_receipt = quote_path.with_suffix(".receipt.json")
-        if (quote_path.exists() and quote_receipt.exists()
-                and 0 <= time.time() - quote_path.stat().st_mtime < 21600
-                and hashlib.sha256(quote_path.read_bytes()).hexdigest() == json.loads(quote_receipt.read_text())["sha256"]):
-            quote = json.loads(quote_path.read_text())
-        else:
+        quote = _cached_payload(quote_path, quote_receipt)
+        if not _valid_quote(quote, symbol):
             quote = yf.Ticker(symbol.removesuffix(".US")).info
-            quote_path.write_text(json.dumps(quote))
-            quote_receipt.write_text(json.dumps({"sha256": hashlib.sha256(quote_path.read_bytes()).hexdigest(),
-                                                "source": "Yahoo Finance info", "retrieved_at_utc": pd.Timestamp.now(tz="UTC").isoformat()}))
-        if (quote.get("symbol") != symbol.removesuffix(".US")
-                or quote.get("quoteType") != "EQUITY" or quote.get("currency") != "USD"):
-            raise ValueError(f"{symbol}: USD common-equity identity not verified")
+            if not _valid_quote(quote, symbol):
+                raise ValueError(f"{symbol}: USD common-equity identity not verified")
+            _write_json(quote_path, quote)
+            _write_json(quote_receipt, {"sha256": hashlib.sha256(quote_path.read_bytes()).hexdigest(),
+                                       "source": "Yahoo Finance info", "retrieved_at_utc": pd.Timestamp.now(tz="UTC").isoformat()})
         if self.mapping is None:
             self.mapping = self._get("https://www.sec.gov/files/company_tickers_exchange.json", "tickers.json")
         rows = [dict(zip(self.mapping["fields"], row)) for row in self.mapping["data"]]
@@ -271,9 +293,11 @@ def valuation_from_facts(payload, prices, splits):
         result[field] = (market_cap / daily[metric]).where(fresh & daily[metric].ne(0))
     result["turnover_rate"] = prices.volume / shares * 100
     result["naps"] = (daily.equity / shares).where(age("equity_end") <= 190)
-    result["roe_ttm"] = (daily.income / daily.equity * 100).where(result.pe_ttm.notna() & result.pb.notna())
+    income_fresh = (age("income_end") <= 190) & daily.income.notna()
+    result["roe_ttm"] = (daily.income / daily.equity * 100).where(
+        income_fresh & (age("equity_end") <= 190) & daily.equity.ne(0))
     result["roa_ttm"] = (daily.income / daily.assets * 100).where(
-        result.pe_ttm.notna() & (age("assets_end") <= 190) & daily.assets.ne(0))
+        income_fresh & (age("assets_end") <= 190) & daily.assets.ne(0))
     result["a_floats"] = np.nan  # SEC common shares do not establish the public float.
     result.attrs["publication_times_verified"] = True
     result.index.name = "date"

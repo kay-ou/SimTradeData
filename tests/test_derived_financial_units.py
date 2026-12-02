@@ -173,6 +173,36 @@ def test_unknown_legacy_roa_blocks_export_without_changing_data(tmp_path):
         assert not (tmp_path / "export").exists()
 
 
+def test_explicit_unknown_roa_repair_keeps_unknown_windows_and_audit(tmp_path, monkeypatch):
+    from scripts.repair_cn_roa import repair
+    from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
+    directory = tmp_path / "mootdx_financial"
+    directory.mkdir()
+    (directory / "gpcw20250331.zip").write_bytes(b"source")
+    monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *a: pd.DataFrame({"raw": [1]}))
+    monkeypatch.setattr(MootdxAffairFetcher, "_convert_to_ptrade_format", lambda *a, **k:
+        pd.DataFrame({"code": ["600001"], "end_date": ["2025-03-31"], "roa": [5.0]}))
+    database = tmp_path / "cn.duckdb"
+    with DuckDBWriter(str(database)) as writer:
+        for day in ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31"]:
+            writer.conn.execute("""INSERT INTO fundamentals(symbol,date,roe,debt_equity_ratio,roa)
+                VALUES ('600000.SS',?,10,100,5)""", [day])
+        writer.conn.execute("UPDATE fundamentals SET roa=10.0/101 WHERE date='2025-03-31'")
+    result = repair(str(database), str(tmp_path / "backup.duckdb"), allow_unknown=True)
+    assert result["cumulative_audit"] == {"unknown": 1}
+    with DuckDBWriter(str(database)) as writer:
+        writer.compute_derived_fundamentals()
+        writer.compute_derived_fundamentals()
+        rows = writer.conn.execute("SELECT roa,roa_ttm FROM fundamentals ORDER BY date").fetchall()
+        assert rows == [(None, None), (5.0, None), (5.0, None), (5.0, None), (5.0, 5.0)]
+        assert writer.conn.execute("SELECT previous_roa,sha256 FROM _cn_roa_repair_audit").fetchone()[0] == 10.0/101
+        writer.write_fundamentals("600000.SS", pd.DataFrame({"date": ["2025-03-31"], "roa": [5.0]}))
+        writer.compute_derived_fundamentals()
+        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(5.0,)] * 5
+    with DuckDBWriter(str(tmp_path / "backup.duckdb")) as original:
+        assert original.conn.execute("SELECT roa FROM fundamentals ORDER BY date LIMIT 1").fetchone()[0] == 10.0/101
+
+
 def test_source_roa_matching_old_formula_is_preserved_and_derived_values_refresh():
     with DuckDBWriter(":memory:") as writer:
         writer.write_fundamentals("600000.SS", pd.DataFrame({"date":["2026-09-30"], "roe":[10.0],
@@ -229,11 +259,16 @@ def test_unverified_source_roa_does_not_mutate_legacy_rows(tmp_path, monkeypatch
     directory.mkdir()
     (directory / "gpcw20260930.zip").touch()
     report = pd.DataFrame({"code":["600000"],"end_date":["2026-09-30"],"roa":[5.0]})
-    if damage == "missing_code": report["code"] = "600001"
-    elif damage == "wrong_date": report["end_date"] = "2026-06-30"
-    elif damage == "duplicate": report = pd.concat([report,report],ignore_index=True)
-    elif damage == "missing_roa": report = report.drop(columns="roa")
-    else: report["roa"] = float("inf")
+    if damage == "missing_code":
+        report["code"] = "600001"
+    elif damage == "wrong_date":
+        report["end_date"] = "2026-06-30"
+    elif damage == "duplicate":
+        report = pd.concat([report,report],ignore_index=True)
+    elif damage == "missing_roa":
+        report = report.drop(columns="roa")
+    else:
+        report["roa"] = float("inf")
     from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
     monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *a: pd.DataFrame({"raw":[1]}))
     monkeypatch.setattr(MootdxAffairFetcher, "_convert_to_ptrade_format", lambda *a, **k: report)

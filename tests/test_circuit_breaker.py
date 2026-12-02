@@ -1,6 +1,6 @@
 """Tests for the circuit breaker module: three-state model."""
 
-import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +14,12 @@ from simtradedata.resilience.circuit_breaker import (
 @pytest.mark.unit
 class TestCircuitBreaker:
     """Tests for CircuitBreaker state transitions."""
+
+    @pytest.fixture(autouse=True)
+    def controlled_clock(self, monkeypatch):
+        self._clock = [0.0]
+        monkeypatch.setattr("simtradedata.resilience.circuit_breaker.time",
+                            SimpleNamespace(monotonic=lambda: self._clock[0]))
 
     def _make_breaker(
         self,
@@ -61,7 +67,7 @@ class TestCircuitBreaker:
         for _ in range(3):
             cb.record_failure()
         assert cb.state is CircuitState.OPEN
-        time.sleep(0.06)
+        self._clock[0] += 0.06
         assert cb.state is CircuitState.HALF_OPEN
 
     def test_half_open_closes_on_success_threshold(self):
@@ -73,7 +79,7 @@ class TestCircuitBreaker:
             cb.record_failure()
         assert cb.state is CircuitState.OPEN
         # Wait for timeout to reach HALF_OPEN.
-        time.sleep(0.06)
+        self._clock[0] += 0.06
         assert cb.state is CircuitState.HALF_OPEN
         # Meet the success threshold.
         cb.record_success()
@@ -87,7 +93,7 @@ class TestCircuitBreaker:
             cb.record_failure()
         assert cb.state is CircuitState.OPEN
         # Wait for timeout to reach HALF_OPEN.
-        time.sleep(0.06)
+        self._clock[0] += 0.06
         assert cb.state is CircuitState.HALF_OPEN
         # A single failure should reopen.
         cb.record_failure()

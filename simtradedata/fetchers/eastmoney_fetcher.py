@@ -11,6 +11,7 @@ from typing import Optional
 
 import pandas as pd
 import requests
+from curl_cffi import requests as browser_requests
 
 from simtradedata.fetchers.base_fetcher import BaseFetcher
 from simtradedata.resilience.retry import RetryConfig, retry
@@ -122,7 +123,14 @@ class EastMoneyFetcher(BaseFetcher):
         self._rate_limit()
         self._session.headers["User-Agent"] = self._next_user_agent()
 
-        resp = self._session.get(url, params=params, timeout=self._timeout)
+        try:
+            resp = self._session.get(url, params=params, timeout=self._timeout)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if not url.startswith("https://push2his.eastmoney.com/"):
+                raise
+            self._rate_limit()
+            resp = browser_requests.get(url, params=params, timeout=self._timeout,
+                                        headers={"Referer": "https://quote.eastmoney.com"}, impersonate="chrome")
         if resp.status_code != 200:
             raise ConnectionError(
                 f"EastMoney API returned HTTP {resp.status_code}"

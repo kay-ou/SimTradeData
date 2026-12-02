@@ -100,17 +100,17 @@ class YFinanceFetcher(BaseFetcher):
                 "Rights",
                 "Units",
                 "Acquisition Corp",
+                r"Preferred\s*(?:Stock|Shares)",
+                r"\b(?:Debentures|ZONES)\b",
             ]
             for pattern in exclude_patterns:
                 df = df[~df["Security Name"].str.contains(pattern, case=False, na=False)]
 
         symbols = df["Symbol"].str.strip().tolist()
 
-        # Remove symbols with special characters (preferred shares, etc.)
-        symbols = [
-            s for s in symbols
-            if s.isalpha() and len(s) <= 5
-        ]
+        # Nasdaq denotes common share classes with a dot; Yahoo uses a dash.
+        symbols = pd.Series(symbols, dtype="string").str.replace(".", "-", regex=False)
+        symbols = symbols[symbols.str.fullmatch(r"[A-Z]{1,5}(?:-[A-Z])?")].tolist()
 
         # Convert to PTrade format
         ptrade_symbols = [convert_to_ptrade_code(s, "yfinance") for s in symbols]

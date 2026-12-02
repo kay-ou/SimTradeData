@@ -115,6 +115,18 @@ def test_integrity_handles_legacy_metadata_without_security_type(tmp_path):
     assert report["valuation"]["latest_count"] == 2
 
 
+def test_integrity_uses_classification_per_symbol_in_mixed_metadata(tmp_path):
+    db_path = tmp_path / "cn.duckdb"
+    create_db(db_path)
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute("UPDATE stock_metadata SET security_type='stock' WHERE symbol='000001.SZ'")
+        conn.execute("INSERT INTO stock_metadata(symbol,security_type) VALUES ('000300.SS','index')")
+        conn.execute("INSERT INTO stock_metadata(symbol) VALUES ('000001.SS')")
+    report = check_integrity(str(db_path), market="cn", target_date="2026-06-24")
+    assert report["active_symbols"] == 2
+    assert report["status"] == "pass"
+
+
 def test_integrity_fails_on_dirty_stock_names(tmp_path):
     db_path = tmp_path / "cn.duckdb"
     create_db(db_path)

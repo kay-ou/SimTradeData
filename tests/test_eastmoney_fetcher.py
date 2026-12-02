@@ -6,6 +6,36 @@ import pandas as pd
 from simtradedata.fetchers.eastmoney_fetcher import EastMoneyFetcher
 
 
+@pytest.mark.parametrize("error_kind", ["connection", "timeout"])
+def test_kline_transport_can_recover_with_browser_client(monkeypatch, error_kind):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import requests
+    error = requests.exceptions.ConnectionError if error_kind == "connection" else requests.exceptions.Timeout
+    fetcher = EastMoneyFetcher(timeout=7)
+    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=error("connection failed")))
+    monkeypatch.setattr(fetcher, "_rate_limit", lambda: None)
+    browser = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"data": {"code": "600000"}}))
+    monkeypatch.setattr("simtradedata.fetchers.eastmoney_fetcher.browser_requests.get", browser)
+    assert fetcher._get("https://push2his.eastmoney.com/api/qt/stock/kline/get", {"secid": "1.600000"}) == {"data": {"code": "600000"}}
+    assert browser.call_args.kwargs["impersonate"] == "chrome"
+    assert browser.call_args.kwargs["timeout"] == 7
+
+
+def test_other_endpoints_keep_original_connection_error(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import requests
+    fetcher = EastMoneyFetcher()
+    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=requests.exceptions.ConnectionError("failed")))
+    monkeypatch.setattr(fetcher, "_rate_limit", lambda: None)
+    browser = Mock()
+    monkeypatch.setattr("simtradedata.fetchers.eastmoney_fetcher.browser_requests.get", browser)
+    with pytest.raises(requests.exceptions.ConnectionError):
+        fetcher._get("https://datacenter-web.eastmoney.com/api/data/v1/get", {})
+    browser.assert_not_called()
+
+
 @pytest.mark.unit
 class TestSecidConversion:
     """Test to_secid static method for various market codes."""

@@ -52,7 +52,8 @@ def _response(url, post, headers):
     if url.startswith("https://push2his.eastmoney.com/"):
         try:
             response = browser_requests.request(
-                "POST" if post else "GET", url, data=post, headers=headers,
+                "POST" if post else "GET", url, data=post,
+                headers={key: value for key, value in headers.items() if key.lower() != "user-agent"},
                 timeout=(10, 30), impersonate="chrome",
             )
         except browser_requests.exceptions.RequestException as error:

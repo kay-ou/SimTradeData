@@ -5,8 +5,10 @@ import logging
 
 import pandas as pd
 
+from simtradedata.fetchers.sec_facts import SecFactsFetcher
 from simtradedata.router.exceptions import DataSourceError, NoSourceAvailable
 from simtradedata.router.route_config import DEFAULT_ROUTE_TABLE, FETCHER_REGISTRY
+from simtradedata.utils.paths import US_DUCKDB_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,12 @@ class SmartRouter:
     def __init__(self, config: dict = None):
         self._config = config or DEFAULT_ROUTE_TABLE
         self._fetchers: dict = {}
+        self._sec_facts = None
+
+    def _us_financials(self):
+        if self._sec_facts is None:
+            self._sec_facts = SecFactsFetcher(US_DUCKDB_PATH.parent / "us_facts")
+        return self._sec_facts
 
     # -- Lifecycle --
 
@@ -391,6 +399,8 @@ class SmartRouter:
 
         if symbol is not None:
             def fetch_from(fetcher, source_name):
+                if source_name == "yfinance":
+                    return self._us_financials().fetch_fundamentals(symbol)
                 return fetcher.fetch_fundamentals(symbol)
 
             return self._try_fetch("fundamentals", fetch_from, symbol=symbol)
@@ -413,13 +423,24 @@ class SmartRouter:
                 available = [c for c in valuation_cols if c in df.columns]
                 return df[available]
             elif source_name == "yfinance":
+                # Disclosed shares may precede the requested window. Include
+                # every split between the oldest usable share count and bar.
+                history_start = (pd.Timestamp(start_date) - pd.Timedelta(days=190)).strftime("%Y-%m-%d")
                 ohlcv_result, _ = fetcher.fetch_batch_ohlcv(
-                    [symbol], start_date, end_date,
+                    [symbol], history_start, end_date,
                 )
                 ohlcv_df = ohlcv_result.get(symbol, pd.DataFrame())
                 if ohlcv_df.empty:
                     return pd.DataFrame()
-                return fetcher.fetch_valuation_data(symbol, ohlcv_df)
+                actions = ohlcv_df.attrs.get("source_actions")
+                splits = (pd.Series([row["split"] for row in actions],
+                          index=pd.to_datetime([row["date"] for row in actions]), dtype=float)
+                          if actions is not None else ohlcv_df["Stock Splits"])
+                if actions is not None:
+                    splits.attrs["unverified_dates"] = [row["date"] for row in actions
+                        if row["split"] not in (0, 1) and row["dividend"] != 0]
+                _, valuation = self._us_financials().fetch_stock_detail(symbol, ohlcv_df, splits)
+                return valuation[valuation.index >= pd.Timestamp(start_date)] if not valuation.empty else valuation
             raise ValueError(f"valuation not supported by {source_name}")
 
         return self._try_fetch("valuation", fetch_from, symbol=symbol)

@@ -127,6 +127,68 @@ def test_failed_refresh_keeps_last_valid_dataset_and_remains_pending(
     assert research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
 
 
+def test_partial_source_preserves_available_data_and_reports_missing_components(tmp_path, monkeypatch):
+    calls = fake_sources(monkeypatch)
+    monkeypatch.setattr(research, "_fund", lambda client, symbol, cutoff, directory: [
+        ("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}),
+         {"missing_datasets": ["reports/" + symbol]}, "publication time unknown")])
+    result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    assert result["failed_units"][0]["unit"] == "513100.SS"
+    manifest = research._manifest(tmp_path / "etf_research")
+    assert manifest["units"]["513100.SS"]["status"] == "partial"
+    assert "nav/513100.SS" in manifest["datasets"]
+    assert "reports/513100.SS" not in manifest["datasets"]
+    assert research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
+    before = (tmp_path / "etf_research/manifest.json").read_bytes()
+    count = len(calls)
+    repeated = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    assert repeated["failed_units"] == result["failed_units"]
+    assert (tmp_path / "etf_research/manifest.json").read_bytes() == before
+    assert len(calls) == count
+
+
+def test_empty_report_source_is_distinct_from_missing_page(tmp_path):
+    path = tmp_path / "reports.json"
+    path.write_text(json.dumps({"Data": [], "TotalCount": 0, "ErrCode": 0}))
+    client = SimpleNamespace(fetch=lambda *args, **kwargs: path)
+    result = research._reports(client, "158000", pd.Timestamp("2026-12-01"))
+    assert result.empty and "available_at" in result.columns
+    path.write_text(json.dumps({"Data": [], "TotalCount": 10, "ErrCode": 0}))
+    with pytest.raises(ValueError, match="公告为空或分页缺失"):
+        research._reports(client, "158000", pd.Timestamp("2026-12-01"))
+
+
+def test_partial_manifest_write_failure_reports_only_the_final_failure(tmp_path, monkeypatch):
+    from pathlib import Path
+    fake_sources(monkeypatch)
+    monkeypatch.setattr(research, "_fund", lambda client, symbol, cutoff, directory: [
+        ("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}),
+         {"missing_datasets": ["reports/" + symbol]}, "publication time unknown")])
+    original = Path.replace
+    rejected = []
+    def replace(path, target):
+        if path.name == "manifest.json.tmp" and not rejected:
+            rejected.append(True)
+            raise OSError("simulated manifest write failure")
+        return original(path, target)
+    monkeypatch.setattr(Path, "replace", replace)
+    result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    assert len(result["failed_units"]) == 1
+    assert "simulated manifest write failure" in result["failed_units"][0]["detail"]
+    assert research._manifest(tmp_path / "etf_research")["units"]["513100.SS"]["status"] == "failed"
+
+
+def test_eastmoney_market_uses_the_working_browser_compatible_transport(monkeypatch):
+    calls = []
+    def request(method, url, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(status_code=200, content=b"{}", raise_for_status=lambda: None)
+    monkeypatch.setattr(research.browser_requests, "request", request)
+    result = research._response("https://push2his.eastmoney.com/api/qt/stock/kline/get", None, {"User-Agent": "Mozilla/5.0"})
+    assert result.content == b"{}"
+    assert calls[0]["impersonate"] == "chrome"
+
+
 def test_export_includes_supplemental_data_and_rejects_corruption(
     tmp_path, monkeypatch
 ):

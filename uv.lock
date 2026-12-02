@@ -1742,6 +1742,7 @@ source = { editable = "." }
 dependencies = [
     { name = "baostock" },
     { name = "cachetools" },
+    { name = "curl-cffi" },
     { name = "duckdb" },
     { name = "mootdx" },
     { name = "numpy" },
@@ -1770,6 +1771,7 @@ dev = [
 requires-dist = [
     { name = "baostock", specifier = ">=0.9.1,<1.0.0" },
     { name = "cachetools", specifier = ">=6.2.1,<7.0.0" },
+    { name = "curl-cffi", specifier = ">=0.7.0" },
     { name = "duckdb", specifier = ">=1.2.0,<2.0.0" },
     { name = "mootdx", specifier = ">=0.11.7,<0.12.0" },
     { name = "numpy", specifier = "<2" },

@@ -493,6 +493,55 @@ class TestExportDelta:
         manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["target_version"] == "2026-06-22"
 
+    @pytest.mark.parametrize("event_date,target_version", [
+        ("2026-06-22", "2026-06-23"),
+        ("2026-06-23", "2026-06-23"),
+        ("2026-06-22", "2026-06-21"),
+    ])
+    @pytest.mark.parametrize("existing_output", [False, True])
+    def test_us_delta_requires_full_baseline_when_history_cutoff_advances(
+        self, tmp_path, event_date, target_version, existing_output,
+    ):
+        dates = pd.to_datetime(["2026-06-19", "2026-06-22", "2026-06-23"])
+        self.writer.write_market_data("TEST.US", pd.DataFrame({
+            "open": [100., 25., 26.], "close": [100., 25., 26.],
+            "high": [100., 25., 26.], "low": [100., 25., 26.], "volume": [100] * 3,
+        }, index=dates))
+        self.writer.write_exrights("TEST.US", pd.DataFrame({
+            "allotted_ps": [3.], "bonus_ps": [1.],
+        }, index=pd.to_datetime([event_date])))
+        output = tmp_path / "delta"
+        if existing_output:
+            output.mkdir()
+            (output / "existing.txt").write_text("keep this package")
+        with pytest.raises(ValueError, match="full baseline"):
+            self.writer.export_delta(str(output), base_version="2026-06-20",
+                                     target_version=target_version, market="us")
+        if existing_output:
+            assert (output / "existing.txt").read_text() == "keep this package"
+        else:
+            assert not output.exists()
+
+    @pytest.mark.parametrize("event_date,split,cash", [
+        ("2026-06-22", 3., 1.),  # already present in the new baseline
+        ("2026-06-23", 3., 0.),  # ordinary split does not truncate history
+        ("2026-06-23", 0., 1.),  # ordinary cash dividend does not truncate history
+        ("2026-06-24", 3., 1.),  # not yet applied to any source quote
+    ])
+    def test_us_delta_allows_unchanged_history_cutoff(self, tmp_path, event_date, split, cash):
+        dates = pd.to_datetime(["2026-06-19", "2026-06-22", "2026-06-23"])
+        self.writer.write_market_data("TEST.US", pd.DataFrame({
+            "open": [100., 25., 26.], "close": [100., 25., 26.],
+            "high": [100., 25., 26.], "low": [100., 25., 26.], "volume": [100] * 3,
+        }, index=dates))
+        self.writer.write_exrights("TEST.US", pd.DataFrame({
+            "allotted_ps": [split], "bonus_ps": [cash],
+        }, index=pd.to_datetime([event_date])))
+        self.writer.export_delta(str(tmp_path / "delta"), base_version="2026-06-22",
+                                 target_version="2026-06-23", market="us")
+        exported = pd.read_parquet(tmp_path / "delta/stocks/TEST.US.parquet")
+        assert exported.date.tolist()[-1] == pd.Timestamp("2026-06-23")
+
     def test_export_delta_rejects_empty_delta(self, tmp_path):
         market_df = pd.DataFrame({
             "date": pd.to_datetime(["2026-06-19"]),
@@ -575,7 +624,10 @@ class TestExportDelta:
             "AAPL.US",
             pd.DataFrame({
                 "date": pd.to_datetime(["2026-03-31"]),
+                "publ_date": ["2026-05-01"],
                 "roe": [20.0],
+                "net_profit_ratio": [20.0],
+                "gross_income_ratio": [30.0],
                 "total_shares": [100.0],
                 "a_floats": [90.0],
             }),
@@ -598,6 +650,10 @@ class TestExportDelta:
         assert (tmp_path / "valuation" / "AAPL.US.parquet").exists()
         assert (tmp_path / "fundamentals" / "AAPL.US.parquet").exists()
         assert (tmp_path / "exrights" / "AAPL.US.parquet").exists()
+        fundamentals = pd.read_parquet(tmp_path / "fundamentals" / "AAPL.US.parquet")
+        assert fundamentals.net_profit_ratio_ttm.isna().all()
+        assert fundamentals.gross_income_ratio_ttm.isna().all()
+        assert fundamentals.roe_ttm.isna().all()
 
     def test_full_export_skips_valuation_symbol_without_stock_match(self, tmp_path):
         market_df = pd.DataFrame({
@@ -1010,6 +1066,18 @@ class TestExrightsDividendExport:
         assert filled["dividend"].tolist() == pytest.approx([0.362, 0.236])
         kept = pd.read_parquet(tmp_path / "000002.SZ.parquet")
         assert kept["dividend"].tolist() == pytest.approx([0.3])
+
+    def test_non_us_export_preserves_combined_action_history(self, tmp_path):
+        self.writer.write_market_data("TEST.HK", pd.DataFrame({
+            "date": pd.to_datetime(["2025-06-13"]), "close": [10.], "volume": [100],
+        }))
+        self.writer.write_exrights("TEST.HK", pd.DataFrame({
+            "date": pd.to_datetime(["2025-06-11", "2025-06-12"]),
+            "allotted_ps": [0., 1.], "bonus_ps": [0.2, 0.3],
+        }))
+        self.writer._export_exrights_batch(tmp_path, market="hk")
+        exported = pd.read_parquet(tmp_path / "TEST.HK.parquet")
+        assert exported.date.tolist() == list(pd.to_datetime(["2025-06-11", "2025-06-12"]))
 
     def test_write_exrights_fills_contract_columns(self):
         # 来源只给 bonus_ps 时，其余事件局部字段必须补齐

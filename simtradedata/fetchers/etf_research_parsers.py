@@ -243,6 +243,14 @@ def share_history(text, reports, code, cutoff):
             "asset_change_pct",
         ],
     )
+    if frame.empty:
+        frame["date"] = pd.to_datetime(frame["date"])
+        frame["available_at"] = pd.Series(dtype="datetime64[ns, UTC]")
+        frame["notice_id"] = pd.Series(dtype=str)
+        frame["fund_code"] = pd.Series(dtype=str)
+        frame["precision_note"] = pd.Series(dtype=str)
+        frame["signal_eligible"] = pd.Series(dtype=bool)
+        return frame
     for field in [
         "subscriptions_100m",
         "redemptions_100m",

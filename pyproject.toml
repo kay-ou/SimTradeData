@@ -13,6 +13,7 @@ dependencies = [
     "duckdb>=1.2.0,<2.0.0",
     "pyarrow>=19.0.0,<20.0.0",
     "yfinance>=0.2.0",
+    "curl-cffi>=0.7.0",
     "mootdx>=0.11.7,<0.12.0",
     "cachetools>=6.2.1,<7.0.0",
     "pandas>=2.3.1,<3.0.0",

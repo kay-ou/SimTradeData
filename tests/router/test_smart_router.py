@@ -1,4 +1,6 @@
 import pytest
+import pandas as pd
+from types import SimpleNamespace
 
 from simtradedata.router.exceptions import NoSourceAvailable
 from simtradedata.router.smart_router import SmartRouter
@@ -73,3 +75,32 @@ class TestModuleExports:
         from simtradedata.router import SmartRouter, DataSourceError, NoSourceAvailable
         assert SmartRouter is not None
         assert issubclass(NoSourceAvailable, DataSourceError)
+
+
+@pytest.mark.parametrize("missing_event_bar", [False, True])
+def test_us_valuation_uses_filing_dates_and_includes_earlier_splits(monkeypatch, missing_event_bar):
+    from simtradedata.fetchers.sec_facts import valuation_from_facts
+    report = dict(end="2025-12-31", filed="2026-01-05", form="10-K", accn="annual")
+    income = dict(report, start="2025-01-01", val=100.)
+    shares = dict(report, val=100.)
+    payload = {"facts": {
+        "us-gaap": {"NetIncomeLoss": {"units": {"USD": [income]}}},
+        "dei": {"EntityCommonStockSharesOutstanding": {"units": {"shares": [shares]}}}}}
+    dates = pd.to_datetime(["2026-01-07", "2026-01-08"])
+    prices = pd.DataFrame({"close": [25., 25.], "volume": [40., 40.], "Stock Splits": [4., 0.]}, index=dates)
+    if missing_event_bar:
+        prices = prices.iloc[1:].copy()
+        prices.attrs["source_actions"] = [{"date": "2026-01-07", "split": 4., "dividend": 0.}]
+    requests = []
+    def download(symbols, start, end):
+        requests.append(start)
+        return {"TEST.US": prices}, {}
+    router = SmartRouter()
+    router._sec_facts = SimpleNamespace(fetch_stock_detail=lambda symbol, bars, splits:
+        (pd.DataFrame(), valuation_from_facts(payload, bars, splits)[0]))
+    monkeypatch.setattr(router, "_try_fetch", lambda kind, callback, **kwargs:
+        callback(SimpleNamespace(fetch_batch_ohlcv=download), "yfinance"))
+    result = router.get_valuation("TEST.US", "2026-01-08", "2026-01-09")
+    assert requests[0] < "2026-01-07"
+    assert result.index.tolist() == [dates[1]]
+    assert result.pe_ttm.iloc[0] == pytest.approx(100.)

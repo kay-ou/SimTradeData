@@ -205,12 +205,31 @@ class YFinanceFetcher(BaseFetcher):
                 available = [c for c in price_cols if c in df.columns]
                 if not available:
                     continue
-                df = df.dropna(subset=available, how="all")
+                event_columns = [column for column in ("Stock Splits", "Dividends") if column in df]
+                has_event = df[event_columns].fillna(0).ne(0).any(axis=1)
+                df = df.loc[df[available].notna().any(axis=1) | has_event]
                 if df.empty:
                     continue
 
                 df = self._unadjust_splits(df)
                 df = df[df.index < pd.Timestamp(end_date)]
+                if df.empty:
+                    continue
+                event_days = df["Stock Splits"].fillna(0).ne(0)
+                if "Dividends" in df:
+                    event_days |= df["Dividends"].fillna(0).ne(0)
+                event_counts = event_days.astype(int).cumsum()
+                dividends = df.get("Dividends", pd.Series(0., index=df.index)).fillna(0)
+                source_actions = [dict(date=day.date().isoformat(), split=float(df.loc[day, "Stock Splits"]),
+                                       dividend=float(dividends.loc[day])) for day in df.index[event_days]]
+                prices = df[["Open", "High", "Low", "Close"]]
+                valid = np.isfinite(prices).all(axis=1) & prices.gt(0).all(axis=1)
+                valid &= df["High"].ge(prices.max(axis=1)) & df["Low"].le(prices.min(axis=1))
+                valid &= np.isfinite(df["Volume"]) & df["Volume"].ge(0)
+                invalid_dates = [str(day.date()) for day in df.index[~valid & prices.notna().any(axis=1)]]
+                if invalid_dates:
+                    logger.warning("Yahoo unusable quote rows for %s: %s", ptrade_sym, invalid_dates)
+                df = df.loc[valid].copy()
                 if df.empty:
                     continue
 
@@ -233,9 +252,8 @@ class YFinanceFetcher(BaseFetcher):
                 # Calculate preclose (previous day's close)
                 df["preclose"] = df["close"].shift(1)
                 # Exporters derive the ex-event reference from corporate actions.
-                event_day = df["Stock Splits"].fillna(0).ne(0)
-                if "Dividends" in df:
-                    event_day |= df["Dividends"].fillna(0).ne(0)
+                # Also catch events on source rows rejected above.
+                event_day = event_counts.reindex(df.index).diff().fillna(0).gt(0)
                 df.loc[event_day, "preclose"] = float("nan")
 
                 # Yahoo supplies no actual traded amount; keep it unknown.
@@ -250,6 +268,8 @@ class YFinanceFetcher(BaseFetcher):
                     df = df.drop(columns=["Adj Close"])
 
                 df.index.name = "date"
+                df.attrs["source_invalid_dates"] = invalid_dates
+                df.attrs["source_actions"] = source_actions
                 ohlcv_result[ptrade_sym] = df
 
             except Exception as e:
@@ -454,6 +474,7 @@ class YFinanceFetcher(BaseFetcher):
                         (ta_cur - ta_prev) / abs(ta_prev) * 100
                     )
 
+        df.attrs["publication_times_verified"] = False
         return df
 
     def _compute_valuation(
@@ -559,6 +580,7 @@ class YFinanceFetcher(BaseFetcher):
         result = df[
             ["pe_ttm", "pb", "ps_ttm", "total_shares", "a_floats", "turnover_rate"]
         ].copy()
+        result.attrs["publication_times_verified"] = False
         result.index.name = "date"
 
         return result

@@ -21,6 +21,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
+from simtradedata.fetchers.sec_facts import SecFactsFetcher
 from simtradedata.utils.paths import US_DUCKDB_PATH
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.writers.duckdb_writer import DuckDBWriter
@@ -58,7 +59,10 @@ class USDownloader:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.fetcher = YFinanceFetcher()
+        self.financial_fetcher = SecFactsFetcher(self.db_path.parent / "us_facts")
         self.writer = DuckDBWriter(db_path=str(self.db_path))
+        self.writer.conn.execute("""CREATE TABLE IF NOT EXISTS us_ohlcv_retries (
+            symbol VARCHAR NOT NULL, date DATE NOT NULL, PRIMARY KEY(symbol,date))""")
         self.custom_symbols = symbols
         self.failed_stocks = []
 
@@ -67,10 +71,15 @@ class USDownloader:
     ) -> str:
         """Get next date after MAX(date) for incremental updates."""
         max_date = self.writer.get_max_date("stocks", symbol)
+        retry_date = self.writer.conn.execute(
+            "SELECT MIN(date) FROM us_ohlcv_retries WHERE symbol=?", [symbol]
+        ).fetchone()[0]
         if max_date:
             next_day = datetime.strptime(max_date, "%Y-%m-%d") + timedelta(days=1)
-            return next_day.strftime("%Y-%m-%d")
-        return default_start
+            start = next_day.strftime("%Y-%m-%d")
+        else:
+            start = default_start
+        return min(start, str(retry_date)) if retry_date else start
 
     # ========================================
     # Phase 1: Stock list
@@ -135,15 +144,38 @@ class USDownloader:
 
                     df = data[sym]
                     sym_start = symbol_starts.get(sym, start_date)
+                    invalid_dates = [day for day in df.attrs.get("source_invalid_dates", [])
+                                     if sym_start <= day < end_date]
+                    if invalid_dates:
+                        self.writer.conn.executemany(
+                            "INSERT INTO us_ohlcv_retries VALUES (?,?) ON CONFLICT DO NOTHING",
+                            [(sym, day) for day in invalid_dates],
+                        )
+                        self.failed_stocks.append(sym)
 
                     # Filter to only new data
                     df = df[df.index >= pd.Timestamp(sym_start)]
                     if df.empty:
                         continue
 
-                    self.writer.write_market_data(sym, df)
+                    # The same chart response supplies corporate actions even
+                    # when the separate metadata endpoint is unavailable.
+                    actions = [row for row in df.attrs.get("source_actions", [])
+                               if sym_start <= row["date"] < end_date]
+                    if actions:
+                        events = pd.DataFrame(actions)
+                        events["allotted_ps"] = events["split"].where(events["split"].gt(0), 1.) - 1.
+                        events["bonus_ps"] = events["dividend"]
+                        self.writer.write_exrights(sym, events)
 
-                    success += 1
+                    self.writer.write_market_data(sym, df)
+                    recovered = pd.DataFrame({"symbol": sym, "date": df.index.date})
+                    self.writer.conn.register("_recovered_us_quotes", recovered)
+                    self.writer.conn.execute("""DELETE FROM us_ohlcv_retries r USING _recovered_us_quotes q
+                        WHERE r.symbol=q.symbol AND r.date=q.date""")
+                    self.writer.conn.unregister("_recovered_us_quotes")
+
+                    success += not invalid_dates
                 except Exception as e:
                     logger.warning(f"Failed to write OHLCV for {sym}: {e}")
                     self.failed_stocks.append(sym)
@@ -181,7 +213,15 @@ class USDownloader:
             for sym in symbols:
                 try:
                     ohlcv = self._load_ohlcv_from_db(sym)
-                    fund_df, val_df = self.fetcher.fetch_stock_detail(sym, ohlcv)
+                    actions = self.writer.conn.execute(
+                        "SELECT date,1+allotted_ps AS ratio,bonus_ps FROM exrights WHERE symbol=? AND allotted_ps!=0 ORDER BY date",
+                        [sym],
+                    ).fetchdf()
+                    splits = pd.Series(actions.ratio.to_numpy(), index=pd.DatetimeIndex(actions.date))
+                    splits.attrs["unverified_dates"] = actions.loc[actions.bonus_ps.ne(0), "date"].tolist()
+                    fund_df, val_df = self.financial_fetcher.fetch_stock_detail(sym, ohlcv, splits)
+                    if fund_df.empty and val_df.empty:
+                        raise ValueError("No supported, dated SEC financial facts")
 
                     if not fund_df.empty:
                         self.writer.write_fundamentals(sym, fund_df)

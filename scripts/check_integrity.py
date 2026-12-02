@@ -87,7 +87,9 @@ def _is_cn_symbol(symbol: str) -> bool:
     if not isinstance(symbol, str) or "." not in symbol:
         return False
     code, suffix = symbol.split(".", 1)
-    return len(code) == 6 and suffix in {"SZ", "SS"} and code[:3] in CN_FALLBACK_PREFIXES
+    prefixes = {"SZ": {"000", "001", "002", "003", "300", "301", "302"},
+                "SS": {"600", "601", "603", "605", "688", "689"}}
+    return len(code) == 6 and code[:3] in prefixes.get(suffix, set())
 
 
 def _has_standard_cn_prefix(symbol: str) -> bool:
@@ -311,8 +313,6 @@ def _active_cn_symbols(
             ORDER BY symbol
             """
         ).fetchall()
-        has_security_type = any(row[3] not in (None, "") for row in rows)
-
         symbols = []
         anomalies = []
         for symbol, listed_date, de_listed_date, security_type, stock_name in rows:
@@ -324,8 +324,8 @@ def _active_cn_symbols(
                 continue
             if current_pool is not None and symbol not in current_pool:
                 continue
-            if has_security_type:
-                if security_type != "1":
+            if security_type not in (None, ""):
+                if security_type not in ("1", "stock"):
                     continue
                 if not isinstance(symbol, str) or not symbol.endswith((".SZ", ".SS")):
                     continue
@@ -633,6 +633,8 @@ def check_integrity(
         "db_path": str(db_file),
         "status": "fail",
         "checks": [],
+        "verification_scope": "local availability and consistency; not source-level historical completeness",
+        "source_completeness_verified": False,
     }
     checks = report["checks"]
 

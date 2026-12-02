@@ -142,6 +142,10 @@ def _us_history_filter(symbol: str, date: str) -> str:
         AND a.date<=(SELECT MAX(q.date) FROM stocks q WHERE q.symbol={symbol})), DATE '1900-01-01')"""
 
 
+def _us_publication_date(alias: str) -> str:
+    return f"coalesce(TRY_CAST({alias}.publ_date AS DATE),try_strptime({alias}.publ_date,'%Y%m%d')::DATE)"
+
+
 def _stock_adjustment_ctes() -> str:
     # Cash deductions after an earlier split are in the new share unit.
     # Convert each deduction to the last traded share unit before aggregating.
@@ -256,7 +260,7 @@ def cn_stock_filter_sql(symbol_expr: str = "symbol") -> str:
     fallback = _CN_STOCK_FILTER.replace("symbol", symbol_expr)
     return f"""(
         EXISTS (SELECT 1 FROM stock_metadata sm WHERE sm.symbol={symbol_expr}
-                AND sm.security_type='1' AND ({symbol_expr} LIKE '%.SZ' OR {symbol_expr} LIKE '%.SS'))
+                AND sm.security_type IN ('1','stock') AND ({symbol_expr} LIKE '%.SZ' OR {symbol_expr} LIKE '%.SS'))
         OR (NOT EXISTS (SELECT 1 FROM stock_metadata sm WHERE sm.symbol={symbol_expr}
                         AND sm.security_type IS NOT NULL AND sm.security_type!='')
             AND {fallback})
@@ -302,6 +306,9 @@ class DuckDBWriter:
 
     def _init_schema(self) -> None:
         """Initialize database schema"""
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS _us_export_baselines (
+            version DATE PRIMARY KEY, history VARCHAR NOT NULL, ambiguous BOOLEAN NOT NULL DEFAULT FALSE
+        )""")
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS stocks (
                 symbol VARCHAR NOT NULL,
@@ -620,7 +627,7 @@ class DuckDBWriter:
                 """)
                 logger.info("Added fundamentals column %s", column)
 
-        for column in ("roa_derived", "roa_ttm_derived"):
+        for column in ("roa_derived", "roa_ttm_derived", "roa_unverified"):
             if column not in column_names:
                 self.conn.execute(f"ALTER TABLE fundamentals ADD COLUMN {column} BOOLEAN")
 
@@ -903,6 +910,9 @@ class DuckDBWriter:
             self.conn.execute("""UPDATE fundamentals SET roa_ttm=NULL, roa_ttm_derived=TRUE
                 WHERE symbol IN (SELECT DISTINCT symbol FROM df)
                   AND roa_ttm_derived IS DISTINCT FROM FALSE""")
+        if table == "fundamentals" and "roa" in df.columns:
+            self.conn.execute("""UPDATE fundamentals f SET roa_unverified=FALSE FROM df
+                WHERE f.symbol=df.symbol AND f.date=df.date AND df.roa IS NOT NULL""")
         self._record_symbol_changes(table, df)
 
     def write_market_data(
@@ -1222,6 +1232,8 @@ class DuckDBWriter:
             df = df.rename(columns={"type": "security_type"})
         if "status" in df.columns and "listing_status" not in df.columns:
             df = df.rename(columns={"status": "listing_status"})
+        if "stock_name" in df.columns:
+            df["stock_name"] = df["stock_name"].astype("string").str.replace("\x00", "", regex=False).str.strip()
 
         columns = [
             "symbol",
@@ -1236,9 +1248,11 @@ class DuckDBWriter:
         df = df[available]
 
         cols_str = ", ".join(available)
+        updates = ", ".join(f"{column}=EXCLUDED.{column}" for column in available if column != "symbol")
+        conflict = f"DO UPDATE SET {updates}" if updates else "DO NOTHING"
         self.conn.execute(f"""
-            INSERT OR REPLACE INTO stock_metadata ({cols_str})
-            SELECT {cols_str} FROM df
+            INSERT INTO stock_metadata ({cols_str}) SELECT {cols_str} FROM df
+            ON CONFLICT(symbol) {conflict}
         """)
         if "symbol" in df.columns:
             self._record_stock_metadata_changes(df["symbol"].dropna().astype(str).tolist())
@@ -1459,10 +1473,10 @@ class DuckDBWriter:
     # Derived fields
     # ========================================
 
-    def _restore_legacy_roa(self, symbol_filter: str) -> None:
+    def _restore_legacy_roa(self, symbol_filter: str, *, allow_unknown: bool = False) -> None:
         """Resolve suspicious untracked old-formula values from local source files."""
         suspects = self.conn.execute(f"""
-            SELECT symbol, date FROM fundamentals
+            SELECT symbol, date, roa FROM fundamentals
             WHERE roa_derived IS NULL AND roa IS NOT NULL
               AND roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
               AND debt_equity_ratio NOT IN (-100, -1, 0)
@@ -1475,8 +1489,8 @@ class DuckDBWriter:
             return
         from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
         directory = self.db_path.parent / "mootdx_financial"
-        reports, restored = {}, []
-        for symbol, day in suspects:
+        reports, source_hashes, restored, unknown, audit = {}, {}, [], [], []
+        for symbol, day, previous in suspects:
             filename = f"gpcw{day.strftime('%Y%m%d')}.zip"
             if filename not in reports:
                 if not (directory / filename).is_file():
@@ -1489,19 +1503,51 @@ class DuckDBWriter:
                 report["code"] = report["code"].astype(str).str.zfill(6)
                 report["end_date"] = pd.to_datetime(report["end_date"]).dt.date
                 reports[filename] = report.set_index(["code", "end_date"])["roa"]
+                if allow_unknown:
+                    source_hashes[filename] = hashlib.sha256((directory / filename).read_bytes()).hexdigest()
             value = reports[filename].get((symbol[:6], day))
             if isinstance(value, pd.Series) or pd.isna(value) or not math.isfinite(float(value)):
-                raise ValueError(f"{symbol} {day} 缺少唯一有效的源 ROA；请重新导入季度财务数据后再导出")
-            restored.append({"symbol": symbol, "date": day, "roa": float(value)})
+                if not allow_unknown:
+                    raise ValueError(f"{symbol} {day} 缺少唯一有效的源 ROA；请重新导入季度财务数据后再导出")
+                value = None
+                unknown.append({"symbol": symbol, "date": day})
+            else:
+                value = float(value)
+            restored.append({"symbol": symbol, "date": day, "roa": value})
+            if allow_unknown:
+                audit.append({"symbol": symbol, "date": day, "previous_roa": previous,
+                              "source_file": filename,
+                              "sha256": source_hashes[filename],
+                              "outcome": "unknown" if value is None else "restored"})
         # Validate all source evidence before changing any stored values.
         frame = pd.DataFrame(restored)
         self.conn.register("_restored_roa", frame)
         try:
-            self.conn.execute("""UPDATE fundamentals f SET roa=r.roa, roa_derived=FALSE
+            self.conn.execute("""UPDATE fundamentals f SET roa=r.roa, roa_derived=FALSE,
+                roa_unverified=(r.roa IS NULL)
                 FROM _restored_roa r WHERE f.symbol=r.symbol AND f.date=r.date""")
             self.conn.execute("""UPDATE fundamentals SET roa_ttm=NULL, roa_ttm_derived=TRUE
                 WHERE symbol IN (SELECT symbol FROM _restored_roa)
                   AND roa_ttm_derived IS DISTINCT FROM FALSE""")
+            for row in unknown:
+                # An unavailable quarter also invalidates its three following
+                # rolling averages; keep independently supplied TTM values.
+                self.conn.execute("""UPDATE fundamentals SET roa_ttm=NULL, roa_ttm_derived=TRUE
+                    WHERE symbol=? AND date IN (SELECT date FROM fundamentals
+                        WHERE symbol=? AND date>=? ORDER BY date LIMIT 4)
+                      AND roa_ttm_derived IS DISTINCT FROM FALSE""",
+                    [row["symbol"], row["symbol"], row["date"]])
+            if audit:
+                self.conn.execute("""CREATE TABLE IF NOT EXISTS _cn_roa_repair_audit (
+                    symbol VARCHAR, date DATE, previous_roa DOUBLE, source_file VARCHAR,
+                    sha256 VARCHAR, outcome VARCHAR, repaired_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+                self.conn.register("_roa_audit", pd.DataFrame(audit))
+                try:
+                    self.conn.execute("""INSERT INTO _cn_roa_repair_audit
+                        (symbol,date,previous_roa,source_file,sha256,outcome)
+                        SELECT * FROM _roa_audit""")
+                finally:
+                    self.conn.unregister("_roa_audit")
             self._record_symbol_changes("fundamentals", frame)
         finally:
             self.conn.unregister("_restored_roa")
@@ -1518,11 +1564,11 @@ class DuckDBWriter:
         delta exports to avoid full-table window function recomputation).
         """
         symbol_filter = ""
-        sub_where = "WHERE roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE"
+        sub_where = "WHERE roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE OR roa_unverified=TRUE"
         if symbols:
             symbols_clause = self._symbols_in_clause(symbols)
             symbol_filter = f"AND symbol IN ({symbols_clause})"
-            sub_where = f"WHERE fundamentals.symbol IN ({symbols_clause}) AND (roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE)"
+            sub_where = f"WHERE fundamentals.symbol IN ({symbols_clause}) AND (roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE OR roa_unverified=TRUE)"
 
         self._restore_legacy_roa(symbol_filter)
 
@@ -1534,7 +1580,8 @@ class DuckDBWriter:
                                 AND debt_equity_ratio != -100
                            THEN roe / (1 + debt_equity_ratio / 100) END,
                 roa_derived = TRUE
-            WHERE ((roa IS NULL AND roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
+            WHERE ((roa IS NULL AND roa_unverified IS DISTINCT FROM TRUE
+                    AND roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
                     AND debt_equity_ratio != -100) OR roa_derived = TRUE)
               {symbol_filter}
         """)
@@ -1571,9 +1618,11 @@ class DuckDBWriter:
         self.conn.execute(f"""
             UPDATE fundamentals f SET roa_ttm=sub.roa_ttm, roa_ttm_derived=TRUE
             FROM (
-                SELECT symbol, date, AVG(roa) OVER (
+                SELECT symbol, date, CASE WHEN COUNT(*) FILTER (WHERE roa_unverified=TRUE) OVER (
                     PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) AS roa_ttm FROM fundamentals {sub_where}
+                ) > 0 THEN NULL ELSE AVG(roa) OVER (
+                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
+                ) END AS roa_ttm FROM fundamentals {sub_where}
             ) sub
             WHERE f.symbol=sub.symbol AND f.date=sub.date
               AND (f.roa_ttm IS NULL OR f.roa_ttm_derived=TRUE)
@@ -1656,6 +1705,8 @@ class DuckDBWriter:
                 from simtradedata.etf_research import export as export_etf_research
                 export_etf_research(self.db_path.parent, output_path)
             self._write_manifest(output_path, market=market)
+            if market == "us":
+                self._record_us_export_history(self._stock_coverage(market)[1])
 
             logger.info(f"Export complete: {output_path}")
         finally:
@@ -1683,18 +1734,7 @@ class DuckDBWriter:
             )
 
         if market == "us":
-            # A merge-only delta cannot remove history excluded by a new cutoff.
-            cutoff = self.conn.execute("""
-                SELECT a.symbol, MAX(a.date) FROM exrights a
-                WHERE a.allotted_ps!=0 AND a.bonus_ps!=0 AND a.date>?::DATE
-                  AND a.date<=(SELECT MAX(s.date) FROM stocks s WHERE s.symbol=a.symbol)
-                GROUP BY a.symbol ORDER BY a.symbol LIMIT 1
-            """, [base_version]).fetchone()
-            if cutoff:
-                raise ValueError(
-                    f"US history cutoff advanced to {cutoff[1]} for {cutoff[0]}; "
-                    "a new full baseline is required before delta export"
-                )
+            self._check_us_export_history(base_version)
 
         self._restore_legacy_roa("")
 
@@ -1776,6 +1816,36 @@ class DuckDBWriter:
             changed_symbols=sorted(changed_symbols),
             files=files,
         )
+        if market == "us":
+            self._record_us_export_history(target_version)
+
+    def _us_export_history(self):
+        rows = self.conn.execute("""SELECT s.symbol,MAX(a.date) FROM
+            (SELECT symbol,MAX(date) last_quote FROM stocks GROUP BY symbol) s
+            LEFT JOIN exrights a ON a.symbol=s.symbol AND a.date<=s.last_quote
+                AND a.allotted_ps!=0 AND a.bonus_ps!=0
+            GROUP BY s.symbol ORDER BY s.symbol""").fetchall()
+        return {symbol: str(cutoff) if cutoff else None for symbol, cutoff in rows}
+
+    def _record_us_export_history(self, version):
+        if not version:
+            return
+        history = json.dumps(self._us_export_history(), sort_keys=True)
+        self.conn.execute("""INSERT INTO _us_export_baselines(version,history) VALUES (?::DATE,?)
+            ON CONFLICT(version) DO UPDATE SET ambiguous=_us_export_baselines.ambiguous
+                OR _us_export_baselines.history!=EXCLUDED.history""", [version, history])
+
+    def _check_us_export_history(self, base_version):
+        installed = self.conn.execute("SELECT history,ambiguous FROM _us_export_baselines WHERE version=?::DATE",
+                                      [base_version]).fetchone()
+        current = self._us_export_history()
+        if installed:
+            previous = json.loads(installed[0])
+            changed = installed[1] or any(current.get(symbol) != cutoff for symbol, cutoff in previous.items())
+        else:
+            changed = any(cutoff is not None for cutoff in current.values())
+        if changed:
+            raise ValueError("US history scope differs from the installed baseline; a new full baseline is required before delta export")
 
     def _changed_stock_metadata_symbols(self, base_version: str) -> list[str]:
         return [r[0] for r in self.conn.execute("""
@@ -1892,7 +1962,7 @@ class DuckDBWriter:
             FROM (
                 SELECT symbol, date
                 FROM data_change_log
-                WHERE table_name = ?
+                WHERE (table_name = ? OR (?='valuation' AND table_name='fundamentals'))
                   AND symbol IS NOT NULL
                   AND date IS NOT NULL
                   AND date <= ?::DATE
@@ -1904,6 +1974,7 @@ class DuckDBWriter:
             ) changed
             GROUP BY symbol
         """, [
+            table_name,
             table_name,
             target_version,
             base_version,
@@ -1992,9 +2063,10 @@ class DuckDBWriter:
             low_limit_sql = f"CASE WHEN regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}') THEN (SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date) ELSE COALESCE((SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date), {low_value}) END AS low_limit"
 
         history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
-        price_available = "s.symbol IS NOT NULL" if market == "us" else "s.volume > 0"
-        reference_date = "CASE WHEN source_quote THEN date END" if market == "us" else "CASE WHEN volume > 0 THEN date END"
-        reference_quote = "wl.source_quote" if market == "us" else "wl.volume > 0"
+        price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
+        active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
+        reference_date = f"CASE WHEN {active_quote} THEN date END"
+        reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_stocks_export AS
             WITH trade_cal AS (
@@ -2020,7 +2092,7 @@ class DuckDBWriter:
                     CASE WHEN {price_available} THEN s.high END AS high,
                     CASE WHEN {price_available} THEN s.low END AS low,
                     CASE WHEN {price_available} THEN s.preclose END AS preclose,
-                    s.symbol IS NOT NULL AS source_quote,
+                    s.close > 0 AND isfinite(s.close) AS source_quote,
                     COALESCE(s.volume, 0) AS volume,
                     CASE WHEN s.symbol IS NULL THEN 0.0 ELSE s.money END AS money
                 FROM lifespans ls
@@ -2113,7 +2185,7 @@ class DuckDBWriter:
             )
         cn_filter = (
             f"AND {self._cn_stock_filter_sql('fundamentals.symbol')}"
-            if market == "cn" else "AND coalesce(TRY_CAST(publ_date AS DATE),try_strptime(publ_date,'%Y%m%d')::DATE) IS NOT NULL"
+            if market == "cn" else f"AND {_us_publication_date('fundamentals')} >= fundamentals.date"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_fundamentals_export AS
@@ -2160,11 +2232,14 @@ class DuckDBWriter:
         changed_cte, changed_params = self._delta_changed_cte_inner(
             "valuation", base_version, target_version
         )
+        fund_cte, fund_params = self._delta_changed_cte_inner("fundamentals", base_version, target_version)
+        changed_cte += " UNION " + fund_cte
+        changed_params += fund_params
         cn_filter = (
             f"AND {self._cn_stock_filter_sql('v.symbol')}"
             if market == "cn" else ""
         )
-        publication_filter = "AND coalesce(TRY_CAST(f2.publ_date AS DATE),try_strptime(f2.publ_date,'%Y%m%d')::DATE) <= v.date" if market == "us" else ""
+        publication_filter = f"AND {_us_publication_date('f2')} BETWEEN f2.date AND v.date" if market == "us" else ""
         history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_valuation_export AS
@@ -2436,18 +2511,13 @@ class DuckDBWriter:
         return rows
 
     def _write_delta_version_file(self, output_dir: Path, target_version: str, market: str) -> None:
-        cn_filter = f"WHERE {self._cn_stock_filter_sql('stocks.symbol')}" if market == "cn" else ""
-        result = self.conn.execute(f"""
-            SELECT
-                (SELECT COUNT(DISTINCT symbol) FROM stocks {cn_filter}) as num_stocks,
-                (SELECT MIN(date)::VARCHAR FROM stocks) as start_date
-        """).fetchone()
+        first, _, count = self._stock_coverage(market)
         version_data = pd.DataFrame([
             {
                 "version": target_version,
-                "num_stocks": result[0] or 0,
+                "num_stocks": count or 0,
                 "export_date": datetime.now().strftime("%Y-%m-%d"),
-                "start_date": result[1] or "",
+                "start_date": str(first) if first else "",
             }
         ])
         version_data.to_parquet(output_dir / "version.parquet", index=False)
@@ -2493,7 +2563,7 @@ class DuckDBWriter:
         market_filter = (
             f"WHERE {self._cn_stock_filter_sql('f.symbol')}"
             if market == "cn"
-            else "WHERE coalesce(TRY_CAST(f.publ_date AS DATE),try_strptime(f.publ_date,'%Y%m%d')::DATE) IS NOT NULL"
+            else f"WHERE {_us_publication_date('f')} >= f.date"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _fundamentals_export AS
@@ -2551,7 +2621,7 @@ class DuckDBWriter:
         ).fetchall()]
 
         chunk_size = 200
-        publication_filter = "AND coalesce(TRY_CAST(f2.publ_date AS DATE),try_strptime(f2.publ_date,'%Y%m%d')::DATE) <= v.date" if market == "us" else ""
+        publication_filter = f"AND {_us_publication_date('f2')} BETWEEN f2.date AND v.date" if market == "us" else ""
         history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
         exported_count = 0
         for offset in range(0, len(symbols), chunk_size):
@@ -2624,9 +2694,10 @@ class DuckDBWriter:
 
         batch_size = 250
         history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
-        price_available = "s.symbol IS NOT NULL" if market == "us" else "s.volume > 0"
-        reference_date = "CASE WHEN source_quote THEN date END" if market == "us" else "CASE WHEN volume > 0 THEN date END"
-        reference_quote = "wl.source_quote" if market == "us" else "wl.volume > 0"
+        price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
+        active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
+        reference_date = f"CASE WHEN {active_quote} THEN date END"
+        reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         total_batches = (len(symbols) + batch_size - 1) // batch_size
         for offset in range(0, len(symbols), batch_size):
             batch = symbols[offset:offset + batch_size]
@@ -2655,7 +2726,7 @@ class DuckDBWriter:
                         CASE WHEN {price_available} THEN s.high END AS high,
                         CASE WHEN {price_available} THEN s.low END AS low,
                         CASE WHEN {price_available} THEN s.preclose END AS preclose,
-                        s.symbol IS NOT NULL AS source_quote,
+                        s.close > 0 AND isfinite(s.close) AS source_quote,
                         COALESCE(s.volume, 0) AS volume,
                         CASE WHEN s.symbol IS NULL THEN 0.0 ELSE s.money END AS money
                     FROM lifespans ls
@@ -2773,12 +2844,37 @@ class DuckDBWriter:
             ON CONFLICT(symbol) DO NOTHING
         """)
 
+    def _stock_coverage(self, market: str):
+        predicate = f"WHERE {self._cn_stock_filter_sql('s0.symbol')}" if market == "cn" else "WHERE TRUE"
+        if market == "us":
+            predicate += " " + _us_history_filter("s0.symbol", "s0.date")
+        return self.conn.execute(f"""SELECT MIN(s0.date),MAX(s0.date),COUNT(DISTINCT s0.symbol)
+            FROM stocks s0 {predicate}""").fetchone()
+
     def _export_metadata(self, output_dir: Path, market: str = "cn") -> None:
         """Export metadata tables using DuckDB COPY"""
 
         financial_sources = self.db_path.parent / "us_financial_sources.json"
-        if market == "us" and financial_sources.exists():
-            (output_dir / "us_financial_sources.json").write_bytes(financial_sources.read_bytes())
+        if market == "us":
+            try:
+                raw = None
+                durable = self.conn.execute("SELECT COUNT(*) FROM information_schema.tables WHERE table_name='_us_repair_runs'").fetchone()[0]
+                if durable:
+                    stored = self.conn.execute("SELECT report FROM _us_repair_runs ORDER BY committed_at DESC,rowid DESC LIMIT 1").fetchone()
+                    if stored:
+                        raw = stored[0].encode()
+                if raw is None and financial_sources.exists():
+                    raw = financial_sources.read_bytes()
+                if raw is not None:
+                    report = json.loads(raw)
+                    if Path(report["database"]).resolve() == self.db_path.resolve():
+                        (output_dir / "us_financial_sources.json").write_bytes(raw)
+                    else:
+                        logger.warning("Skipping US financial provenance for a different database")
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.warning("Skipping invalid US financial provenance")
+        if market == "us":
+            (output_dir / "us_history_cutoffs.json").write_text(json.dumps(self._us_export_history(), sort_keys=True))
 
         # Before exporting stock_metadata, ensure it's populated from stock_pool
         # This ensures all A-shares are included, not just those with downloaded data
@@ -2850,25 +2946,15 @@ class DuckDBWriter:
             """)
 
         # version.parquet
-        cn_filter = (
-            f"WHERE {self._cn_stock_filter_sql('s0.symbol')}"
-            if market == "cn" else ""
-        )
-        result = self.conn.execute(f"""
-            SELECT
-                (SELECT MAX(date)::VARCHAR FROM stocks) as version,
-                (SELECT COUNT(DISTINCT s0.symbol) FROM stocks s0 {cn_filter}) as num_stocks,
-                CURRENT_DATE as export_date,
-                (SELECT MIN(date)::VARCHAR FROM stocks) as start_date
-        """).fetchone()
+        first, last, count = self._stock_coverage(market)
 
         version_data = pd.DataFrame(
             [
                 {
-                    "version": result[0] or "",
-                    "num_stocks": result[1] or 0,
-                    "export_date": str(result[2]),
-                    "start_date": result[3] or "",
+                    "version": str(last) if last else "",
+                    "num_stocks": count or 0,
+                    "export_date": datetime.now().strftime("%Y-%m-%d"),
+                    "start_date": str(first) if first else "",
                 }
             ]
         )
@@ -2877,14 +2963,7 @@ class DuckDBWriter:
 
     def _write_manifest(self, output_dir: Path, market: str = "cn") -> None:
         """Write manifest.json"""
-        cn_filter = (
-            f"WHERE {self._cn_stock_filter_sql('s0.symbol')}"
-            if market == "cn" else ""
-        )
-        result = self.conn.execute(f"""
-            SELECT MIN(s0.date), MAX(s0.date), COUNT(DISTINCT s0.symbol)
-            FROM stocks s0 {cn_filter}
-        """).fetchone()
+        result = self._stock_coverage(market)
 
         start_date = str(result[0]) if result[0] else ""
         end_date = str(result[1]) if result[1] else ""

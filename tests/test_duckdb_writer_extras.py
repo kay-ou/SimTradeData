@@ -537,10 +537,75 @@ class TestExportDelta:
         self.writer.write_exrights("TEST.US", pd.DataFrame({
             "allotted_ps": [split], "bonus_ps": [cash],
         }, index=pd.to_datetime([event_date])))
+        self.writer._record_us_export_history("2026-06-22")
         self.writer.export_delta(str(tmp_path / "delta"), base_version="2026-06-22",
                                  target_version="2026-06-23", market="us")
         exported = pd.read_parquet(tmp_path / "delta/stocks/TEST.US.parquet")
         assert exported.date.tolist()[-1] == pd.Timestamp("2026-06-23")
+
+    def test_us_delta_rejects_cutoff_activated_after_baseline(self, tmp_path):
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [100.], "volume": [100]}, index=pd.to_datetime(["2026-06-19"])))
+        self.writer.write_market_data("B.US", pd.DataFrame({"close": [10.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        self.writer.write_exrights("A.US", pd.DataFrame({"allotted_ps": [3.], "bonus_ps": [1.]}, index=pd.to_datetime(["2026-06-22"])))
+        self.writer.export_to_parquet(str(tmp_path / "baseline"), market="us")
+        assert pd.read_parquet(tmp_path / "baseline/stocks/A.US.parquet").close.tolist() == [100.]
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-24"])))
+        with pytest.raises(ValueError, match="full baseline"):
+            self.writer.export_delta(str(tmp_path / "delta"), "2026-06-23", "2026-06-24", market="us")
+        assert not (tmp_path / "delta").exists()
+
+    def test_us_delta_tracks_scope_across_successive_packages(self, tmp_path):
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [100., 25.], "volume": [100, 100]}, index=pd.to_datetime(["2026-06-19", "2026-06-23"])))
+        self.writer.write_exrights("A.US", pd.DataFrame({"allotted_ps": [3.], "bonus_ps": [1.]}, index=pd.to_datetime(["2026-06-22"])))
+        self.writer.export_to_parquet(str(tmp_path / "baseline"), market="us")
+        manifest = json.loads((tmp_path / "baseline/manifest.json").read_text())
+        assert manifest["date_range"]["start"] == "2026-06-23"
+        version = pd.read_parquet(tmp_path / "baseline/metadata/version.parquet").iloc[0]
+        assert version.start_date == "2026-06-23"
+        assert json.loads((tmp_path / "baseline/metadata/us_history_cutoffs.json").read_text()) == {"A.US": "2026-06-22"}
+        for date, base in [("2026-06-24", "2026-06-23"), ("2026-06-25", "2026-06-24")]:
+            self.writer.write_market_data("A.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime([date])))
+            self.writer.export_delta(str(tmp_path / date), base, date, market="us")
+            assert self.writer.conn.execute("SELECT COUNT(*) FROM _us_export_baselines WHERE version=?::DATE", [date]).fetchone()[0] == 1
+
+    def test_us_same_version_with_different_scope_requires_fresh_baseline(self, tmp_path):
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [100.], "volume": [100]}, index=pd.to_datetime(["2026-06-19"])))
+        self.writer.write_market_data("B.US", pd.DataFrame({"close": [10.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        self.writer.export_to_parquet(str(tmp_path / "first"), market="us")
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        self.writer.write_exrights("A.US", pd.DataFrame({"allotted_ps": [3.], "bonus_ps": [1.]}, index=pd.to_datetime(["2026-06-22"])))
+        self.writer.export_to_parquet(str(tmp_path / "second"), market="us")
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-24"])))
+        with pytest.raises(ValueError, match="full baseline"):
+            self.writer.export_delta(str(tmp_path / "delta"), "2026-06-23", "2026-06-24", market="us")
+
+    def test_us_delta_updates_valuations_after_fundamental_publication_correction(self, tmp_path):
+        dates = pd.to_datetime(["2026-06-05", "2026-06-30"])
+        self.writer.write_market_data("A.US", pd.DataFrame({"close": [100., 100.], "volume": [100, 100]}, index=dates))
+        self.writer.write_valuation("A.US", pd.DataFrame({"pe_ttm": [100., 100.]}, index=dates))
+        quarter = pd.to_datetime(["2026-03-31"])
+        self.writer.write_fundamentals("A.US", pd.DataFrame({"roe": [20.], "publ_date": ["2026-05-01"]}, index=quarter))
+        self.writer.export_to_parquet(str(tmp_path / "baseline"), market="us")
+        self.writer.conn.execute("DELETE FROM data_change_log")
+        self.writer.write_fundamentals("A.US", pd.DataFrame({"roe": [20.], "publ_date": ["2026-07-01"]}, index=quarter))
+        self.writer.export_delta(str(tmp_path / "delta"), "2026-06-30", "2026-07-02", market="us")
+        corrected = pd.read_parquet(tmp_path / "delta/valuation/A.US.parquet")
+        assert corrected.date.tolist() == list(dates)
+        assert corrected.roe.isna().all()
+
+    def test_us_metadata_does_not_copy_another_database_report(self, tmp_path):
+        with DuckDBWriter(str(tmp_path / "first.duckdb")) as writer:
+            source = tmp_path / "us_financial_sources.json"
+            source.write_text(json.dumps({"database": str(tmp_path / "second.duckdb")}))
+            metadata = tmp_path / "wrong"
+            metadata.mkdir()
+            writer._export_metadata(metadata, market="us")
+            assert not (metadata / "us_financial_sources.json").exists()
+            source.write_text(json.dumps({"database": str(tmp_path / "first.duckdb")}))
+            matching = tmp_path / "matching"
+            matching.mkdir()
+            writer._export_metadata(matching, market="us")
+            assert (matching / "us_financial_sources.json").read_bytes() == source.read_bytes()
 
     def test_export_delta_rejects_empty_delta(self, tmp_path):
         market_df = pd.DataFrame({

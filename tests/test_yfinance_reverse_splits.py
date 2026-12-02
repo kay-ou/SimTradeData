@@ -180,3 +180,15 @@ def test_valuation_share_basis_is_consistent_across_splits(monkeypatch,method,ra
         assert valuation.turnover_rate.tolist()==pytest.approx([10.]*len(history))
         assert valuation.total_shares.iloc[0]==pytest.approx(current_shares/ratio)
         assert valuation.a_floats.iloc[0]==pytest.approx(current_float/ratio)
+def test_common_share_classes_are_not_dropped_from_download_universe(monkeypatch):
+    from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
+    rows = pd.DataFrame({
+        "Symbol": ["AAPL", "BRK.A", "BRK.B", "BF.B", "BAC.P", "FOO.WT", "CCZ", "AAP", "File Creation Time: 20261202"],
+        "ETF": ["N"] * 9, "Test Issue": ["N"] * 9,
+        "Security Name": ["Apple Common Stock", "Berkshire Class A Common Stock", "Berkshire Class B Common Stock",
+                          "Brown Forman Class B Common Stock", "Depositary Shares Representing Preferred Stock",
+                          "Foo Warrants", "Comcast Corporation ZONES", "Advance Auto Parts Inc.", ""],
+    })
+    monkeypatch.setattr(pd, "read_csv", lambda *args, **kwargs: rows)
+    assert YFinanceFetcher().fetch_stock_list() == ["AAPL.US", "BRK-A.US", "BRK-B.US", "BF-B.US", "AAP.US"]
+

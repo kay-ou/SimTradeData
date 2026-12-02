@@ -148,6 +148,45 @@ def _seed(conn):
     """)
 
 
+def test_zero_volume_etf_quotes_survive_full_and_delta_exports(tmp_path):
+    with DuckDBWriter(":memory:") as writer:
+        writer.conn.execute("""INSERT INTO stocks(symbol,date,open,close,high,low,volume)
+            VALUES ('511230.SS','2026-06-23',100.391,100.391,100.391,100.391,0),
+                   ('511230.SS','2026-06-24',100.4,100.4,100.4,100.4,0)""")
+        stocks = tmp_path / "full"
+        stocks.mkdir()
+        writer._export_stocks_batch(stocks, market="cn")
+        frame = pd.read_parquet(stocks / "511230.SS.parquet")
+        assert frame.close.tolist() == [100.391, 100.4]
+        delta = tmp_path / "delta"
+        delta.mkdir()
+        writer._export_delta_stocks_table(delta, "2026-06-23", "2026-06-24", market="cn")
+        frame = pd.read_parquet(delta / "511230.SS.parquet")
+        assert frame.close.tolist() == [100.4]
+
+
+def test_metadata_name_cleanup_preserves_other_source_fields():
+    with DuckDBWriter(":memory:") as writer:
+        writer.write_stock_metadata(pd.DataFrame({"symbol": ["600519.SS"], "listed_date": ["2001-08-27"],
+                                                  "security_type": ["1"], "blocks": ['{"ZJHHY":[]}']}))
+        writer.write_stock_metadata(pd.DataFrame({"symbol": ["600519.SS"], "stock_name": [" 贵州茅台\x00 "]}))
+        assert writer.conn.execute("SELECT stock_name,listed_date,security_type,blocks FROM stock_metadata").fetchone() == (
+            "贵州茅台", "2001-08-27", "1", '{"ZJHHY":[]}')
+
+
+def test_full_version_uses_exported_stock_coverage(tmp_path):
+    import json
+    with DuckDBWriter(":memory:") as writer:
+        writer.conn.execute("""INSERT INTO stocks(symbol,date,open,close,high,low,volume)
+            VALUES ('600519.SS','2026-12-01',10,10,10,10,100),
+                   ('000300.SS','2015-01-01',100,100,100,100,100),
+                   ('000300.SS','2026-12-02',100,100,100,100,100)""")
+        writer._export_metadata(tmp_path, market="cn")
+        writer._write_manifest(tmp_path, market="cn")
+        assert pd.read_parquet(tmp_path / "version.parquet").version.iloc[0] == "2026-12-01"
+        assert json.loads((tmp_path / "manifest.json").read_text())["version"] == "2026-12-01"
+
+
 @pytest.mark.unit
 class TestStocksBatchExport:
     @pytest.fixture(scope="class")

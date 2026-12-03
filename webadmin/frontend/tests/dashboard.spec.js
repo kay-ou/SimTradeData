@@ -24,6 +24,7 @@ for (const symbols of ['159919.SZ, 159920.SZ', '159919.SZ，159920.SZ', '159919.
 test('one smart button fills gaps from cache and verifies the result', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   await page.goto('/');
   await expect(page).toHaveTitle('SimTradeData · 数据管理');
   await expect(page.getByRole('heading', { name: '准备回测数据' })).toBeVisible();
@@ -34,9 +35,17 @@ test('one smart button fills gaps from cache and verifies the result', async ({ 
   await page.screenshot({ path: '/tmp/simtrade-ui-simple-desktop.png', fullPage: true });
   await page.getByRole('button', { name: '更新回测数据', exact: true }).click();
   await expect(page.locator('.task-status')).toHaveText('已完成', { timeout: 30000 });
-  await expect(page.locator('.comparison')).toContainText('1 → 3');
-  await expect(page.locator('.comparison')).toContainText('0 → 9');
+  const priceComparison = page.locator('.comparison').filter({ hasText: '股票日线记录' });
+  await expect(priceComparison).toContainText('1 → 3');
+  await expect(priceComparison).toContainText('0 → 9');
+  await expect(page.getByRole('group', { name: 'ETF补充资料更新结果' })).toContainText('失败 0 个单元');
   await expect(page.getByRole('button', { name: '已是最新' })).toBeDisabled();
+  await expect(page.locator('vite-error-overlay')).toHaveCount(0);
+  await page.screenshot({ path: '/tmp/simtradedata-ci-fixed-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.screenshot({ path: '/tmp/simtradedata-ci-fixed-mobile.png', fullPage: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   await expect(page.getByRole('heading', { name: '更新记录' })).toHaveCount(0);
   await page.getByRole('button', { name: '查看本地数据详情' }).click();
   await expect(page.locator('tbody tr').first().locator('td').nth(2)).toHaveText('4');

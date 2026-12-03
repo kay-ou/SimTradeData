@@ -11,6 +11,7 @@ def setup_download(monkeypatch, args, tdx_ok=True):
     calls = []
     monkeypatch.setattr(sys, "argv", ["download.py", *args])
     monkeypatch.setattr(download, "print_data_status", lambda: None)
+    monkeypatch.setattr(download, "run_calendar_sync", lambda: True)
     monkeypatch.setattr(
         download, "run_tdx_download_and_import", lambda: calls.append("tdx") or tdx_ok
     )

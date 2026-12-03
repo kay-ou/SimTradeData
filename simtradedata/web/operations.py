@@ -659,12 +659,23 @@ def update_calendar(data_dir, plan, db_path=None):
 
 
 def update_etf_research(data_dir, plan):
+    import duckdb
     from simtradedata.etf_research import update, local_etfs
     request = plan['request']
     selected = local_etfs(data_dir, request['symbols']) if request['symbols'] else None
     if selected == []:
         return {'written': 0, 'skipped': 0, 'failed_units': []}
-    return update(data_dir, selected, request['start_date'], request['end_date'], request['mode'] == 'refresh',
+    start = request['start_date']
+    database = Path(data_dir) / 'cn.duckdb'
+    if request.get('dataset') == 'daily' and database.exists():
+        # Daily requests can be narrowed to a price gap, while the next
+        # recommendation checks supplements across the stored backtest history.
+        with duckdb.connect(str(database), read_only=True) as conn:
+            where = ' WHERE symbol IN (' + ','.join('?' for _ in request['symbols']) + ')' if request['symbols'] else ''
+            first = conn.execute('SELECT MIN(date) FROM stocks' + where, request['symbols']).fetchone()[0]
+        if first:
+            start = min(start, str(first))
+    return update(data_dir, selected, start, request['end_date'], request['mode'] == 'refresh',
                   emit=lambda **event: emit(stage='etf_research', **event))
 
 

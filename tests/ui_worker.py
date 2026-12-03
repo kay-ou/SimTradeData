@@ -1,6 +1,7 @@
 """Run real UI update operations with deterministic, offline market sources."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 
@@ -8,6 +9,7 @@ from tests.ui_server import etfs
 from simtradedata.fetchers.mootdx_fetcher import MootdxFetcher
 from simtradedata.web import etf_catalogue, operations, etf_listing
 from simtradedata.writers.duckdb_writer import DuckDBWriter
+from simtradedata import etf_research as research
 
 etf_catalogue.load_etfs = etfs
 etf_listing.fetch_etf_listing_info = lambda *args: None
@@ -32,7 +34,37 @@ def calendar(data_dir, plan):
 
 MootdxFetcher.fetch_daily_bars = bars
 operations.update_calendar = calendar
-operations.update_etf_research = lambda *args: {'written': 0, 'skipped': 0, 'failed_units': []}
+
+
+def fixture_dataset(client, key, cutoff, **columns):
+    client.fetch('https://example.test/ui/' + key, key.replace('/', '_') + '.json')
+    return (key, pd.DataFrame({'date': [cutoff], **columns}),
+            {'source': 'offline UI fixture'}, 'Synthetic browser-test data')
+
+
+def fixture_fund(client, symbol, cutoff, directory):
+    market, _, client.local_input_sha256 = research._local_market(directory, symbol, cutoff)
+    records = [
+        fixture_dataset(client, 'nav/' + symbol, cutoff, unit_nav=[1.]),
+        fixture_dataset(client, 'shares/' + symbol, cutoff, total_shares=[1000.]),
+        fixture_dataset(client, 'reports/' + symbol, cutoff, notice_id=['ui-fixture'], publication_date=[cutoff]),
+    ]
+    if not market.empty:
+        client.fetch('https://example.test/ui/prices/' + symbol, symbol + '_prices.json')
+        records.append(('unadjusted/' + symbol, market.assign(source='SimTradeData stocks 未复权日线'),
+                        {'source': 'SimTradeData stocks 未复权日线'}, 'Synthetic browser-test data'))
+    return records
+
+
+# Keep the real update, receipt validation and export paths. Only the public
+# source responses are replaced with deterministic offline fixtures.
+research._response = lambda *args: SimpleNamespace(content=b'{"fixture":"offline UI test data"}')
+research._fund = fixture_fund
+research._index = lambda client, unit, cutoff: [fixture_dataset(client, 'indexes/' + unit, cutoff, close=[1.])]
+research._csi300 = lambda client, cutoff: [fixture_dataset(client, 'indexes/csi300', cutoff, close=[1.])]
+research._gold = lambda client, cutoff: [fixture_dataset(client, 'indexes/au9999', cutoff, close=[1.])]
+research._fx = lambda client, cutoff, start, emit: [fixture_dataset(client, 'fx/usd_cny', cutoff,
+                                                                 usd_cny=[7.], publication_date=[cutoff])]
 
 if __name__ == '__main__':
     raise SystemExit(operations.main())

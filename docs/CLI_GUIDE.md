@@ -180,8 +180,16 @@ rsync -a data/export/us/ /path/to/SimTradeLab/data/us/
 
 普通导出从DuckDB重建目标目录，不在原Parquet文件上合并。维护者可生成独立增量包：
 
+完整包和增量包在同一数据库事务快照中准备，验证成功后再替换目标目录。若进程在目录替换中断，下一次导出会从相邻的 `.<目录名>.previous` 恢复上一完整包；该目录不在临时清理范围内。
+
 ```bash
 uv run python scripts/export_parquet.py --delta --base-version 2026-06-20 --target-version 2026-06-22
 ```
 
+美股历史范围发生变化时，旧基线不能直接合并增量，需重新安装完整包。同日修复后的完整包通过 `manifest.json` 的 `history_id` 区分；生成下一增量时传入 `--market us --base-history-id <已安装包的history_id>`。每个增量也提供新的 `history_id`，供后续增量使用。只有日期版本的旧调用在范围存在歧义时会安全拒绝。
+
 GitHub Releases提供完整基线；COS提供基线和带索引的增量链。发布、生产调度与失败恢复见[运维说明](OPERATIONS.md)。字段和目录结构见[Parquet格式](PTRADE_PARQUET_FORMAT.md)。
+
+SEC 批量修复可通过 `scripts/repair_us_valuation.py --security-directory <nasdaqtraded.txt>` 使用 Nasdaq 官方证券目录快照核实普通股报价单位。目录文件和摘要保存在修复审计目录中。ADS、ADR 或没有明确普通股名称的报价不计算股数相关估值；可验证的发行人财务比率仍保留。当前证券名称不能证明全部历史单位转换，报告会保留这一限制。
+
+旧库的 ROE TTM 若没有来源标记，程序无法确认它来自外部来源还是旧计算。重算前会把原值保存在 `_legacy_roe_ttm_audit`，然后按已存四个季度生成明确标记的派生值；重新导入的来源 TTM 值会保留并优先使用。

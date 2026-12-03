@@ -184,14 +184,20 @@ def reports_frame(payload, code, cutoff):
     raw = pd.DataFrame(payload["Data"])
     if (
         raw.empty
+        or not {"FUNDCODE", "ID"}.issubset(raw.columns)
         or not raw.FUNDCODE.eq(code).all()
         or len(raw) != payload["TotalCount"]
+        or raw.ID.isna().any()
+        or raw.ID.astype(str).str.strip().eq("").any()
+        or raw.ID.duplicated().any()
     ):
         raise ValueError("报告公告缺失、代码不符或未获取全部分页")
     frame = raw.rename(
         columns={"TITLE": "title", "PUBLISHDATE": "publication_date", "ID": "notice_id"}
     )
     frame["publication_date"] = pd.to_datetime(frame.publication_date).dt.normalize()
+    if frame.publication_date.isna().any():
+        raise ValueError("报告公告日期为空或无效")
     frame = frame[frame.publication_date <= cutoff].copy()
     # 源只有公告日期，保守地在该日期结束后才允许使用。
     frame["available_at"] = (
@@ -243,8 +249,11 @@ def share_history(text, reports, code, cutoff):
             "asset_change_pct",
         ],
     )
+    frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
+    if frame.date.isna().any():
+        raise ValueError("日期为空或无效")
+    frame = frame[frame.date <= cutoff].copy()
     if frame.empty:
-        frame["date"] = pd.to_datetime(frame["date"])
         frame["available_at"] = pd.Series(dtype="datetime64[ns, UTC]")
         frame["notice_id"] = pd.Series(dtype=str)
         frame["fund_code"] = pd.Series(dtype=str)
@@ -260,8 +269,8 @@ def share_history(text, reports, code, cutoff):
         frame[field] = pd.to_numeric(frame[field].str.replace(",", ""), errors="coerce")
     frame = clean_daily(frame, [], cutoff)
     for field in ["total_shares_100m", "net_assets_100m_cny"]:
-        if not (frame[field].dropna() >= 0).all():
-            raise ValueError("历史份额或资产为负")
+        if not np.isfinite(frame[field].dropna()).all() or not (frame[field].dropna() >= 0).all():
+            raise ValueError("历史份额或资产为负或非有限")
     announcements = reports.copy()
     announcements["date"] = announcements.title.map(quarter_end)
     announcements = (
@@ -377,6 +386,8 @@ def h10_frame(text, release_date):
             )
         )
     frame = pd.DataFrame(records)
-    if frame.empty or not (frame.usd_cny > 0).all():
-        raise ValueError("H10人民币数据为空或非正")
+    if frame.empty or not np.isfinite(frame.usd_cny).all() or not (frame.usd_cny > 0).all():
+        raise ValueError("H10人民币数据为空、非有限或非正")
+    if frame.date.duplicated().any():
+        raise ValueError("H10同一公布版本包含重复观测日期")
     return frame

@@ -2,6 +2,7 @@
 
 # Dotted import paths for lazy instantiation.
 FETCHER_REGISTRY = {
+    "sec": "simtradedata.fetchers.sec_facts.SecFactsFetcher",
     "etf_pcf": "simtradedata.fetchers.etf_pcf_fetcher.EtfPcfFetcher",
     "mootdx": "simtradedata.fetchers.mootdx_unified_fetcher.MootdxUnifiedFetcher",
     "eastmoney": "simtradedata.fetchers.eastmoney_fetcher.EastMoneyFetcher",
@@ -21,7 +22,7 @@ DEFAULT_ROUTE_TABLE = {
     },
     "fundamentals": {
         "cn": ["mootdx"],
-        "us": ["yfinance"],
+        "us": ["sec"],
     },
     "valuation": {
         "cn": ["baostock"],

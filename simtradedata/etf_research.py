@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from curl_cffi import requests as browser_requests
 
 from simtradedata.fetchers import etf_research_parsers as parsers
 from simtradedata.resilience.retry import RetryConfig, retry
+from simtradedata.utils.directory_publication import directory_publication, recover_directory
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.web.daily_categories import is_exchange_etf
 
@@ -75,12 +77,16 @@ def _response(url, post, headers):
 
 def default_end_date():
     current = pd.Timestamp.now(tz="Asia/Shanghai")
-    day = current.normalize()
-    if current.hour * 60 + current.minute < 15 * 60 + 30:
-        day -= pd.Timedelta(days=1)
-    while day.weekday() >= 5:
-        day -= pd.Timedelta(days=1)
-    return day.tz_localize(None)
+    import exchange_calendars as xc
+    calendar = xc.get_calendar("XSHG")
+    day = current.date()
+    if not calendar.first_session.date() <= day <= calendar.last_session.date():
+        raise ValueError("Shanghai exchange calendar does not cover the current date")
+    schedule = calendar.schedule.loc[str(day - pd.Timedelta(days=35)):str(day)]
+    completed = schedule[schedule["close"] + pd.Timedelta(minutes=30) <= current]
+    if completed.empty:
+        raise ValueError("No completed Shanghai session in the calendar")
+    return completed.index[-1].tz_localize(None)
 
 
 def date_range(start, end=None):
@@ -152,9 +158,13 @@ def _merge_history(root, key, frame, previous):
         keys.append("publication_date")
     elif key.startswith("reports/"):
         keys.append("notice_id")
-    result = pd.concat([old, frame], ignore_index=True).drop_duplicates(
-        keys, keep="first" if key.startswith("fx/") else "last"
-    )
+    combined = pd.concat([old, frame], ignore_index=True)
+    if key.startswith("unadjusted/"):
+        combined["_local_priority"] = combined.source.isin(["SimTradeData stocks 未复权日线", "local"])
+        combined = combined.sort_values("_local_priority", kind="stable")
+    result = combined.drop_duplicates(keys, keep="first" if key.startswith("fx/") else "last")
+    if "_local_priority" in result:
+        result = result.drop(columns="_local_priority")
     result = result.sort_values(keys).reset_index(drop=True)
     return result, result.equals(original)
 
@@ -332,6 +342,8 @@ class SourceClient:
         return None
 
     def fetch(self, url, name, post=None, referer=None, immutable=False, validate=None):
+        if not isinstance(name, str) or not name or name in {".", ".."} or Path(name).name != name or "\\" in name:
+            raise ValueError("Source cache filename must be a single path component")
         # 当次可变响应独立保存。只有已验证的历史H10归档复用永久缓存。
         folder = self.root / "raw" / ("h10" if immutable else self.run_id)
         path = folder / name
@@ -621,12 +633,15 @@ def _fx(client, cutoff, start, emit):
         "https://www.federalreserve.gov/releases/h10/releaseDates.json",
         "h10_release_dates.json",
     )
+    calendar_dates = [date for year in json.loads(path.read_text())
+                      for month in year["Months"] for date in month["Dates"]]
+    if any(not isinstance(day, str) or not re.fullmatch(r"\d{8}", day) for day in calendar_dates):
+        raise ValueError("H10 release calendar dates must use YYYYMMDD")
+    pd.to_datetime(calendar_dates, format="%Y%m%d", errors="raise")
     dates = sorted(
         {
             date
-            for year in json.loads(path.read_text())
-            for month in year["Months"]
-            for date in month["Dates"]
+            for date in calendar_dates
             if (pd.Timestamp(start) - pd.Timedelta(days=14)).strftime("%Y%m%d")
             <= date
             <= cutoff.strftime("%Y%m%d")
@@ -661,7 +676,7 @@ def _fx(client, cutoff, start, emit):
             return frame, worker.sources, None, None
         except Exception as error:
             if phase != "validation" or isinstance(error, OSError):
-                return None, [], str(error), "retrieval"
+                return None, [], str(error) or type(error).__name__, "retrieval"
             preserved = []
             for name in list(worker.sources):
                 metadata = client.root / name
@@ -684,7 +699,7 @@ def _fx(client, cutoff, start, emit):
                     raw.unlink()
                     metadata.unlink()
                 preserved.append(str(saved_meta.relative_to(client.root)))
-            return None, preserved, str(error), "validation"
+            return None, preserved, str(error) or type(error).__name__, "validation"
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {pool.submit(fetch_date, day): day for day in dates}
@@ -692,12 +707,12 @@ def _fx(client, cutoff, start, emit):
             try:
                 frame, sources, error, phase = future.result()
                 client.sources.extend(sources)
-                if error:
+                if phase is not None:
                     (retrieval_failures if phase == "retrieval" else quarantined).append({"date": futures[future], "detail": error})
                 else:
                     frames.append(frame)
             except Exception as error:
-                retrieval_failures.append({"date": futures[future], "detail": str(error)})
+                retrieval_failures.append({"date": futures[future], "detail": str(error) or type(error).__name__})
             if index % 50 == 0:
                 emit(
                     message=f"汇率公布归档 {index}/{len(dates)}",
@@ -760,7 +775,7 @@ def update(
         for number, unit in enumerate(units, 1):
             receipt = manifest["units"].get(unit, {})
             try:
-                if not force and _receipt_covers(receipt, start, str(cutoff.date())) and _local_input_matches(data_dir, unit, receipt):
+                if not force and receipt.get("status") == "ok" and _receipt_covers(receipt, start, str(cutoff.date())) and _local_input_matches(data_dir, unit, receipt):
                     if all(
                         (root / manifest["datasets"][key]["path"]).is_file()
                         and (root / manifest["datasets"][key]["path"]).stat().st_size
@@ -799,6 +814,9 @@ def update(
                     datasets = _fx(client, cutoff, fx_start, emit)
                 if not datasets:
                     raise ValueError("未返回可保存的ETF补充资料")
+                missing = sorted({key for _, _, identity, _ in datasets for key in identity.get("missing_datasets", [])})
+                if any(key in manifest["datasets"] for key in missing):
+                    raise ValueError("刷新缺少此前可用的必需数据，保留完整旧数据组：" + ", ".join(missing))
                 for key, frame, identity, limitation in datasets:
                     if frame.empty:
                         raise ValueError("ETF补充资料为空：" + key)
@@ -845,7 +863,6 @@ def update(
                     unit_written += len(frame)
                     keys.append(key)
                 candidate["datasets"].update(records)
-                missing = sorted({key for _, _, identity, _ in datasets for key in identity.get("missing_datasets", [])})
                 candidate["units"][unit] = dict(
                     status="partial" if missing else "ok",
                     parser_sha256=parser_sha256,
@@ -959,11 +976,20 @@ def export(data_dir, output_dir):
     if not (root / "manifest.json").exists():
         return 0
     target = Path(output_dir) / "etf_research"
-    if target.resolve() == root.resolve():
-        raise ValueError("导出目录不能覆盖ETF补充数据源")
-    with ProcessLock(str(Path(data_dir) / ".etf-research.lock"), exit_on_contention=False):
+    resolved_target, resolved_root = target.resolve(), root.resolve()
+    if (resolved_target == resolved_root or resolved_target in resolved_root.parents
+            or resolved_root in resolved_target.parents):
+        raise ValueError("导出目录不能覆盖或包含ETF补充数据源，也不能位于数据源内部")
+    if target.exists() and not target.is_dir():
+        raise ValueError("ETF导出目标必须为目录")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with ProcessLock(str(Path(data_dir) / ".etf-research.lock"), exit_on_contention=False), \
+            ProcessLock(str(target.parent / ".etf-research-export.lock"), exit_on_contention=False), \
+            tempfile.TemporaryDirectory(prefix=".etf-export-", dir=target.parent) as staging:
+        recover_directory(target)
         manifest = _manifest(root)
-        target.mkdir(parents=True, exist_ok=True)
+        prepared = Path(staging) / "etf_research"
+        prepared.mkdir()
         exported = json.loads(json.dumps(manifest))
         copied_sources = {}
         for key, record in exported["datasets"].items():
@@ -976,7 +1002,7 @@ def export(data_dir, output_dir):
                 raise ValueError("ETF补充数据文件损坏或路径异常：" + key)
             if not re.fullmatch(r"[a-z_]+/[a-z0-9_.A-Z]+", key):
                 raise ValueError("ETF补充数据键不合法")
-            destination = target / (key + ".parquet")
+            destination = prepared / (key + ".parquet")
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, destination)
             record["path"] = key + ".parquet"
@@ -1003,11 +1029,13 @@ def export(data_dir, output_dir):
                 ):
                     raise ValueError("ETF原始来源损坏")
                 for file in [raw, source]:
-                    copied = target / file.relative_to(root)
+                    copied = prepared / file.relative_to(root)
                     copied.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(file, copied)
                 copied_sources[metadata] = payload
-        (target / "manifest.json").write_text(
+        (prepared / "manifest.json").write_text(
             json.dumps(exported, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        with directory_publication(prepared, target):
+            pass
         return len(exported["datasets"])

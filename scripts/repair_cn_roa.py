@@ -6,8 +6,10 @@ Missing or malformed source archives still abort without changing financials.
 """
 
 import argparse
+import os
 from pathlib import Path
 import shutil
+import tempfile
 
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.writers.duckdb_writer import DuckDBWriter
@@ -22,7 +24,10 @@ def repair(database: str, backup: str, *, allow_unknown: bool = False) -> dict:
     with ProcessLock(str(path.parent / ".download.lock"), exit_on_contention=False):
         with DuckDBWriter(str(path)) as writer:
             writer.conn.execute("CHECKPOINT")
-            shutil.copy2(path, saved)
+            with tempfile.TemporaryDirectory(prefix=".roa-backup-", dir=saved.parent) as staging:
+                completed = Path(staging) / "database.duckdb"
+                shutil.copy2(path, completed)
+                os.link(completed, saved)
             writer.begin()
             try:
                 writer._restore_legacy_roa("", allow_unknown=allow_unknown)

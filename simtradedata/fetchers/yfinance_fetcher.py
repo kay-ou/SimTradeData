@@ -306,7 +306,11 @@ class YFinanceFetcher(BaseFetcher):
         val_df = pd.DataFrame()
         if not ohlcv_df.empty:
             info = self._safe_get_info(ticker)
-            splits = ticker.splits if info.get("sharesOutstanding") else None
+            try:
+                splits = ticker.splits if info.get("sharesOutstanding") else None
+            except Exception as error:
+                logger.warning(f"Failed to verify splits for {symbol}; valuation unavailable: {error}")
+                return fund_df, val_df
             val_df = self._compute_valuation(ohlcv_df, income, balance, info, splits)
 
         return fund_df, val_df

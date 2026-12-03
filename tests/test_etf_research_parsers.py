@@ -105,6 +105,64 @@ def test_h10_year_boundary_uses_real_release_date_and_delays_availability():
         h10_frame(text, "20260106")
 
 
+@pytest.mark.parametrize("rate", ["Infinity", "-Infinity", "NaN"])
+def test_h10_rejects_nonfinite_rates(rate):
+    text = f"""Release Date: January 5, 2026
+        <table><tr><th>COUNTRY</th><th>CURRENCY</th><th>Jan. 2</th></tr>
+        <tr><td>CHINA, P.R.</td><td>YUAN</td><td>{rate}</td></tr></table>"""
+    with pytest.raises(ValueError, match="H10"):
+        h10_frame(text, "20260105")
+
+
+@pytest.mark.parametrize("notice_ids", [["same", "same"], ["valid", None], ["valid", " "]])
+def test_report_pagination_requires_distinct_nonmissing_notice_ids(notice_ids):
+    payload = {"TotalCount": 2, "Data": [{"FUNDCODE": "513100", "ID": identifier,
+        "TITLE": "季度报告", "PUBLISHDATE": "2026-11-01"} for identifier in notice_ids]}
+    with pytest.raises(ValueError):
+        reports_frame(payload, "513100")
+
+
+def test_reports_reject_missing_dates_before_cutoff_filtering():
+    payload = {"TotalCount": 2, "Data": [{"FUNDCODE": "513100", "ID": str(index),
+        "TITLE": "季度报告", "PUBLISHDATE": day} for index, day in enumerate(["2026-11-01", None])]}
+    with pytest.raises(ValueError, match="日期"):
+        reports_frame(payload, "513100")
+
+
+def test_h10_rejects_duplicate_observations_within_one_release():
+    text = """Release Date: January 5, 2026
+        <table><tr><th>COUNTRY</th><th>CURRENCY</th><th>Jan. 2</th><th>Jan. 2</th></tr>
+        <tr><td>CHINA, P.R.</td><td>YUAN</td><td>7.0</td><td>7.1</td></tr></table>"""
+    with pytest.raises(ValueError, match="重复"):
+        h10_frame(text, "20260105")
+
+
+@pytest.mark.parametrize("shares,assets", [("Infinity", "1"), ("1", "Infinity")])
+def test_share_signals_reject_nonfinite_scale(shares, assets):
+    html = f"""<table><tr><th>日期</th><th>期间申购（亿份）</th><th>期间赎回（亿份）</th>
+        <th>期末总份额（亿份）</th><th>期末净资产（亿元）</th><th>净资产变动率</th></tr>
+        <tr><td>2020-03-31</td><td>---</td><td>---</td><td>{shares}</td><td>{assets}</td><td>---</td></tr></table>"""
+    reports = pd.DataFrame({"title": ["2020年第一季度报告"], "available_at": [pd.Timestamp("2020-04-29", tz="UTC")], "notice_id": ["one"]})
+    with pytest.raises(ValueError, match="非有限"):
+        share_history("var gmbd_apidata={content:" + json.dumps(html) + "};", reports, "513100")
+
+
+@pytest.mark.parametrize("day", ["2026-12-31", "invalid"])
+def test_share_history_outside_cutoff_is_empty_but_invalid_dates_fail(day):
+    html = f"""<table><tr><th>日期</th><th>期间申购（亿份）</th><th>期间赎回（亿份）</th>
+        <th>期末总份额（亿份）</th><th>期末净资产（亿元）</th><th>净资产变动率</th></tr>
+        <tr><td>{day}</td><td>---</td><td>---</td><td>1</td><td>1</td><td>---</td></tr></table>"""
+    text = "var gmbd_apidata={content:" + json.dumps(html) + "};"
+    if day == "invalid":
+        with pytest.raises(ValueError):
+            share_history(text, pd.DataFrame(), "513100")
+    else:
+        frame = share_history(text, pd.DataFrame(), "513100")
+        assert frame.empty
+        assert str(frame.date.dtype) == "datetime64[ns]"
+        assert str(frame.available_at.dtype) == "datetime64[ns, UTC]"
+
+
 def test_unadjusted_market_rejects_duplicate_or_impossible_prices():
     source = dict(
         data=dict(
@@ -133,6 +191,10 @@ def test_explicit_zero_scale_is_retained_without_share_signals(shares, assets):
     })
     frame = share_history("var gmbd_apidata={content:" + json.dumps(html) + "};", reports, "513100")
     assert frame.net_assets_100m_cny.iloc[0] == 0
+    if shares == "0":
+        assert frame.total_shares_100m.iloc[0] == 0
+    else:
+        assert pd.isna(frame.total_shares_100m.iloc[0])
     assert not frame.signal_eligible.any()
     with pytest.raises(ValueError, match="负"):
         share_history("var gmbd_apidata={content:" + json.dumps(html.replace("<td>0.00</td>", "<td>-1</td>")) + "};", reports, "513100")

@@ -9,6 +9,26 @@ from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
 
+def test_failed_split_lookup_preserves_fundamentals(monkeypatch):
+    class Ticker:
+        quarterly_income_stmt = pd.DataFrame({"income": [1]})
+        quarterly_balance_sheet = pd.DataFrame({"equity": [1]})
+
+        @property
+        def splits(self):
+            raise RuntimeError("rate limited")
+
+    monkeypatch.setattr("simtradedata.fetchers.yfinance_fetcher.yf.Ticker", lambda *a: Ticker())
+    fetcher = YFinanceFetcher(rate_limit=0)
+    expected = pd.DataFrame({"roe": [10.]})
+    monkeypatch.setattr(fetcher, "_compute_fundamentals", lambda *a: expected)
+    monkeypatch.setattr(fetcher, "_safe_get_info", lambda *a: {"sharesOutstanding": 100})
+    monkeypatch.setattr(fetcher, "_compute_valuation", lambda *a: pytest.fail("unverified splits must not produce valuations"))
+    fundamentals, valuation = fetcher.fetch_stock_detail("TEST.US", pd.DataFrame({"close": [100.]}))
+    pd.testing.assert_frame_equal(fundamentals, expected)
+    assert valuation.empty
+
+
 def test_split_and_reverse_split_events_survive_storage(monkeypatch):
     actions = pd.DataFrame(
         {"Stock Splits": [4.0, 0.1, 0.0, 0.0], "Dividends": [0.0, 0.0, 0.5, 0.0]},
@@ -191,4 +211,3 @@ def test_common_share_classes_are_not_dropped_from_download_universe(monkeypatch
     })
     monkeypatch.setattr(pd, "read_csv", lambda *args, **kwargs: rows)
     assert YFinanceFetcher().fetch_stock_list() == ["AAPL.US", "BRK-A.US", "BRK-B.US", "BF-B.US", "AAP.US"]
-

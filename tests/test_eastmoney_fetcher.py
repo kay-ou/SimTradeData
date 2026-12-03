@@ -12,14 +12,26 @@ def test_kline_transport_can_recover_with_browser_client(monkeypatch, error_kind
     from unittest.mock import Mock
     import requests
     error = requests.exceptions.ConnectionError if error_kind == "connection" else requests.exceptions.Timeout
+    calls = []
+
+    def requests_get(url, **kwargs):
+        calls.append(("requests", url, kwargs["params"]))
+        raise error("connection failed")
+
+    def browser_get(url, **kwargs):
+        calls.append(("browser", url, kwargs["params"]))
+        return SimpleNamespace(status_code=200, json=lambda: {"data": {"code": "600000"}})
+
     fetcher = EastMoneyFetcher(timeout=7)
-    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=error("connection failed")))
+    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=requests_get))
     monkeypatch.setattr(fetcher, "_rate_limit", lambda: None)
-    browser = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"data": {"code": "600000"}}))
+    browser = Mock(side_effect=browser_get)
     monkeypatch.setattr("simtradedata.fetchers.eastmoney_fetcher.browser_requests.get", browser)
     assert fetcher._get("https://push2his.eastmoney.com/api/qt/stock/kline/get", {"secid": "1.600000"}) == {"data": {"code": "600000"}}
     assert browser.call_args.kwargs["impersonate"] == "chrome"
     assert browser.call_args.kwargs["timeout"] == 7
+    assert calls == [("requests", "https://push2his.eastmoney.com/api/qt/stock/kline/get", {"secid": "1.600000"}),
+                     ("browser", "https://push2his.eastmoney.com/api/qt/stock/kline/get", {"secid": "1.600000"})]
 
 
 def test_other_endpoints_keep_original_connection_error(monkeypatch):
@@ -27,13 +39,15 @@ def test_other_endpoints_keep_original_connection_error(monkeypatch):
     from unittest.mock import Mock
     import requests
     fetcher = EastMoneyFetcher()
-    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=requests.exceptions.ConnectionError("failed")))
+    original_error = requests.exceptions.ConnectionError("failed")
+    fetcher._session = SimpleNamespace(headers={}, get=Mock(side_effect=original_error))
     monkeypatch.setattr(fetcher, "_rate_limit", lambda: None)
     browser = Mock()
     monkeypatch.setattr("simtradedata.fetchers.eastmoney_fetcher.browser_requests.get", browser)
-    with pytest.raises(requests.exceptions.ConnectionError):
+    with pytest.raises(requests.exceptions.ConnectionError) as raised:
         fetcher._get("https://datacenter-web.eastmoney.com/api/data/v1/get", {})
     browser.assert_not_called()
+    assert raised.value is original_error
 
 
 @pytest.mark.unit

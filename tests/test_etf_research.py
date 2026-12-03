@@ -397,6 +397,20 @@ def test_web_stock_only_request_does_not_download_etf_sources(tmp_path, monkeypa
     ]
 
 
+@pytest.mark.parametrize("symbols,expected", [([], "2026-11-17"), (["159919.SZ"], "2026-11-18")])
+def test_daily_supplement_covers_existing_history_outside_price_gap(tmp_path, monkeypatch, symbols, expected):
+    from simtradedata.web.operations import update_etf_research
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        for symbol, day in [("600000.SS", "2026-11-17"), ("159919.SZ", "2026-11-18")]:
+            writer.write_market_data(symbol, pd.DataFrame({"close": [1.], "volume": [100]}, index=pd.to_datetime([day])))
+    observed = []
+    monkeypatch.setattr(research, "update", lambda directory, selected, start, end, force, **kwargs:
+                        observed.append((start, end)) or {"failed_units": []})
+    update_etf_research(tmp_path, {"request": {"dataset": "daily", "symbols": symbols,
+                        "start_date": "2026-11-19", "end_date": "2026-11-20", "mode": "auto"}})
+    assert observed == [(expected, "2026-11-20")]
+
+
 def test_web_auto_plan_checks_supplements_even_when_daily_prices_are_complete(
     tmp_path, monkeypatch
 ):

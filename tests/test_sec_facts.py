@@ -58,19 +58,82 @@ def test_missing_quarter_and_stale_disclosures_stay_unknown():
     payload["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"].pop(1)
     prices = pd.DataFrame({"close": 100., "volume": 10.}, index=pd.to_datetime(["2026-01-06", "2026-10-01"]))
     valuation, _ = valuation_from_facts(payload, prices, None)
+    assert prices.index[0] in valuation.index
+    assert pd.isna(valuation.loc[prices.index[0], "pe_ttm"])
+    assert valuation.loc[prices.index[0], "pb"] == pytest.approx(10.)
     assert valuation.pe_ttm.isna().all()
     assert prices.index[1] not in valuation.index
 
 
-def test_ytd_subtraction_supplies_the_fourth_quarter():
+@pytest.mark.parametrize("repeat_ytd", [False, True])
+def test_ytd_subtraction_supplies_the_fourth_quarter(repeat_ytd):
     payload = facts()
     rows = payload["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
     rows[-1].update(start="2025-01-01", val=100, form="10-K")
     rows.append(dict(start="2025-01-01", end="2025-09-30", filed="2025-11-01", val=75, form="10-Q", accn="2"))
-    prices = pd.DataFrame({"close": [100.], "volume": [10.]}, index=pd.to_datetime(["2026-01-06"]))
+    if repeat_ytd:
+        rows.append(dict(start="2025-01-01", end="2025-09-30", filed="2026-01-05", val=75, form="10-K", accn="3"))
+    rows.append(dict(start="2026-01-01", end="2026-03-31", filed="2026-05-01", val=35, form="10-Q", accn="next-q1"))
+    prices = pd.DataFrame({"close": [100., 100.], "volume": [10., 10.]}, index=pd.to_datetime(["2026-01-06", "2026-05-02"]))
     valuation, fundamentals = valuation_from_facts(payload, prices, None)
     assert valuation.pe_ttm.iloc[0] == pytest.approx(100.)
+    assert valuation.pe_ttm.iloc[1] == pytest.approx(10000. / 110.)
     assert fundamentals.loc["2025-12-31", "net_profit_ratio"] == pytest.approx(10.)
+    assert fundamentals.loc["2025-12-31", "publ_date"] == "2026-01-06"
+
+
+@pytest.mark.parametrize("form", ["10-K", "10-K/A"])
+@pytest.mark.parametrize("repeat_revised_ytd", [False, True])
+def test_restatement_requires_compatible_ytd_before_restoring_q4(form, repeat_revised_ytd):
+    payload = facts()
+    rows = payload["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+    rows[-1].update(start="2025-01-01", val=100, form="10-K")
+    rows.append(dict(start="2025-01-01", end="2025-09-30", filed="2025-11-01", val=75, form="10-Q", accn="2"))
+    rows.append(dict(start="2025-01-01", end="2025-12-31", filed="2026-02-01", val=85, form=form, accn="restatement"))
+    if repeat_revised_ytd:
+        rows.append(dict(start="2025-01-01", end="2025-09-30", filed="2026-02-01", val=60, form=form, accn="restatement"))
+    rows.append(dict(start="2026-01-01", end="2026-03-31", filed="2026-05-01", val=35, form="10-Q", accn="next-q1"))
+    dates = pd.to_datetime(["2026-01-06", "2026-02-01", "2026-02-02", "2026-05-02"])
+    prices = pd.DataFrame({"close": 100., "volume": 10.}, index=dates)
+    valuation, fundamentals = valuation_from_facts(payload, prices, None)
+    assert valuation.pe_ttm.iloc[:2].tolist() == pytest.approx([100., 100.])
+    assert valuation.pe_ttm.iloc[2] == pytest.approx(10000. / 85.)
+    if repeat_revised_ytd:
+        assert valuation.pe_ttm.iloc[3] == pytest.approx(10000. / 110.)
+    else:
+        assert pd.isna(valuation.pe_ttm.iloc[3])
+    # A future restatement must not erase or change the first published Q4.
+    assert fundamentals.loc["2025-12-31", "publ_date"] == "2026-01-06"
+    assert fundamentals.loc["2025-12-31", "net_profit_ratio"] == pytest.approx(10.)
+
+
+def test_original_filing_with_changed_comparatives_does_not_reuse_old_ytd():
+    from simtradedata.fetchers.sec_facts import filing_snapshots
+    payload = facts()
+    rows = payload["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"]
+    rows[-1].update(start="2025-01-01", val=100, form="10-K")
+    rows.extend([
+        dict(start="2024-01-01", end="2024-12-31", filed="2025-05-01", val=80, form="10-Q", accn="0"),
+        dict(start="2025-01-01", end="2025-09-30", filed="2025-11-01", val=75, form="10-Q", accn="2"),
+        # A restatement can appear in an original 10-K, not only a /A form.
+        dict(start="2024-01-01", end="2024-12-31", filed="2026-01-05", val=70, form="10-K", accn="3"),
+    ])
+    _, fundamentals = filing_snapshots(payload)
+    assert pd.Timestamp("2025-12-31") not in fundamentals.index
+
+
+def test_sequential_ytd_preserves_revenue_and_gross_profit_quarters():
+    payload = facts()
+    gaap = payload["facts"]["us-gaap"]
+    gaap["GrossProfit"] = copy.deepcopy(gaap["Revenues"])
+    for tag, annual, ytd in [("Revenues", 1000., 750.), ("GrossProfit", 400., 300.)]:
+        rows = gaap[tag]["units"]["USD"]
+        rows[-1].update(start="2025-01-01", val=annual, form="10-K")
+        rows.append(dict(start="2025-01-01", end="2025-09-30", filed="2025-11-01", val=ytd, form="10-Q", accn="2"))
+    prices = pd.DataFrame({"close": [100.], "volume": [10.]}, index=pd.to_datetime(["2026-01-06"]))
+    _, fundamentals = valuation_from_facts(payload, prices, None)
+    assert fundamentals.loc["2025-12-31", "net_profit_ratio"] == pytest.approx(10.)
+    assert fundamentals.loc["2025-12-31", "gross_income_ratio"] == pytest.approx(40.)
 
 
 def test_goods_only_revenue_is_not_used_as_total_company_revenue():
@@ -132,7 +195,7 @@ def test_rebuild_replaces_unsafe_values_and_keeps_backup(tmp_path, monkeypatch, 
     quotes = tmp_path / "quotes"
     quotes.mkdir()
     (quotes / "batch-0000.json").write_text(json.dumps({"quoteResponse": {
-        "result": [{"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY"}]}}))
+        "result": [{"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"}]}}))
     output = tmp_path / "audit"
     if ambiguous_issuer:
         with pytest.raises(ValueError, match="Empty financial rebuild"):
@@ -176,7 +239,7 @@ def repair_inputs(tmp_path, monkeypatch):
     quotes = tmp_path / "quotes"
     quotes.mkdir()
     (quotes / "batch-0000.json").write_text(json.dumps({"quoteResponse": {
-        "result": [{"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY"}]}}))
+        "result": [{"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"}]}}))
     return database, archive, mapping, quotes, tmp_path / "audit"
 
 
@@ -312,7 +375,7 @@ def test_committed_repair_publication_can_resume_without_rebuilding(repair_input
     def no_staging(task):
         raise AssertionError("a committed repair must not be staged again")
     monkeypatch.setattr(repair_us_valuation, "_stage", no_staging)
-    repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    repair_us_valuation.publish_repair(database, output)
     report = json.loads((output / "result.json").read_text())
     assert report["publication_status"] == "complete"
     assert report["after"]["valuation"] == 1
@@ -358,6 +421,227 @@ def test_uncommitted_repair_retry_requires_new_output(repair_inputs):
         rebuild(database, archive, mapping, quotes, output, allow_empty=True)
     with DuckDBWriter(str(database)) as writer:
         assert writer.conn.execute("SELECT pe_ttm FROM valuation").fetchone()[0] == 999.
+
+
+def test_new_rebuild_cannot_silently_republish_old_inputs(repair_inputs):
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    old_report = (output / "result.json").read_bytes()
+    new_archive = archive.with_name("new-companyfacts.zip")
+    new_archive.write_bytes(b"different snapshot")
+    with pytest.raises(ValueError, match="--resume-publication"):
+        repair_us_valuation.rebuild(database, new_archive, mapping, quotes, output)
+    assert (output / "result.json").read_bytes() == old_report
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT pe_ttm FROM valuation").fetchone()[0] == 100.
+
+
+def test_mismatched_replacement_counts_rollback_under_optimization(repair_inputs, monkeypatch):
+    if __debug__:
+        import subprocess
+        import sys
+        result = subprocess.run([sys.executable, "-O", "-B", "-m", "pytest", "-q",
+            __file__ + "::test_mismatched_replacement_counts_rollback_under_optimization"],
+            capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    original_stage = repair_us_valuation._stage
+
+    def incorrect_count(task):
+        result = original_stage(task)
+        result["valuation_rows"] += 1
+        return result
+
+    monkeypatch.setattr(repair_us_valuation, "_stage", incorrect_count)
+    with pytest.raises(ValueError, match="row counts"):
+        repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT pe_ttm FROM valuation").fetchone()[0] == 999.
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("receipt_state", ["missing", "incomplete"])
+def test_missing_eligible_issuer_quote_does_not_clear_other_history(repair_inputs, receipt_state):
+    import json
+    import zipfile
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    payload = {**facts(), "cik": 456}
+    with zipfile.ZipFile(archive, "a") as file:
+        file.writestr("CIK0000000456.json", json.dumps(payload))
+    mapping.write_text(json.dumps({"fields": ["cik", "ticker"], "data": [[123, "TEST"], [456, "OTHER"]]}))
+    if receipt_state == "incomplete":
+        (quotes / "batch-0001.json").write_text(json.dumps({"quoteResponse": {"result": [{"symbol": "OTHER", "quoteType": "EQUITY", "longName": "Test Common Stock"}]}}))
+    with DuckDBWriter(str(database)) as writer:
+        writer.write_market_data("OTHER.US", pd.DataFrame({"close": [100.], "volume": [10.]}, index=pd.to_datetime(["2026-01-06"])))
+        writer.write_valuation("OTHER.US", pd.DataFrame({"pe_ttm": [888.]}, index=pd.to_datetime(["2026-01-06"])))
+    with pytest.raises(ValueError, match="OTHER.US"):
+        repair_us_valuation.rebuild(database, archive, mapping, quotes, output, allow_empty=True)
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT pe_ttm FROM valuation ORDER BY symbol").fetchall() == [(888.,), (999.,)]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("invalid_facts", [None, []])
+def test_malformed_issuer_facts_cannot_partially_replace_history(repair_inputs, invalid_facts):
+    import json
+    import zipfile
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    malformed = {"cik": 456}
+    if invalid_facts is not None:
+        malformed["facts"] = invalid_facts
+    with zipfile.ZipFile(archive, "a") as file:
+        file.writestr("CIK0000000456.json", json.dumps(malformed))
+    mapping.write_text(json.dumps({"fields": ["cik", "ticker"], "data": [[123, "TEST"], [456, "OTHER"]]}))
+    (quotes / "batch-0001.json").write_text(json.dumps({"quoteResponse": {"result": [{"symbol": "OTHER", "quoteType": "EQUITY", "longName": "Test Common Stock", "currency": "USD"}]}}))
+    with DuckDBWriter(str(database)) as writer:
+        writer.write_market_data("OTHER.US", pd.DataFrame({"close": [100.], "volume": [10.]}, index=pd.to_datetime(["2026-01-06"])))
+        writer.write_valuation("OTHER.US", pd.DataFrame({"pe_ttm": [888.]}, index=pd.to_datetime(["2026-01-06"])))
+    with pytest.raises(ValueError, match="Malformed SEC"):
+        repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT pe_ttm FROM valuation ORDER BY symbol").fetchall() == [(888.,), (999.,)]
+    assert not output.exists()
+
+
+def test_failed_journal_completion_does_not_publish_complete_reports(repair_inputs, monkeypatch):
+    import json
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    original_publish = repair_us_valuation._publish_repair
+
+    def fail_journal(*args):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(repair_us_valuation.duckdb, "connect", lambda *a, **k: (_ for _ in ()).throw(OSError("journal unavailable")))
+            return original_publish(*args)
+
+    monkeypatch.setattr(repair_us_valuation, "_publish_repair", fail_journal)
+    with pytest.raises(OSError, match="journal unavailable"):
+        repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    assert not (output / "result.json").exists()
+    assert not (database.parent / "us_financial_sources.json").exists()
+    with DuckDBWriter(str(database)) as writer:
+        assert json.loads(writer.conn.execute("SELECT report FROM _us_repair_runs").fetchone()[0])["publication_status"] == "pending"
+    monkeypatch.setattr(repair_us_valuation, "_publish_repair", original_publish)
+    assert repair_us_valuation.publish_repair(database, output)["publication_status"] == "complete"
+
+
+def test_later_disclosed_ratio_gets_conservative_quarter_publication():
+    from simtradedata.fetchers.sec_facts import filing_snapshots
+    payload = facts()
+    gaap = payload["facts"]["us-gaap"]
+    gaap["Assets"] = {"units": {"USD": [{**row, "val": 2000} for row in gaap["StockholdersEquity"]["units"]["USD"]]}}
+    revenue = gaap["Revenues"]["units"]["USD"].pop()
+    _, early = filing_snapshots(payload)
+    assert early.loc["2025-12-31", "roa"] == 1.25
+    assert early.loc["2025-12-31", "publ_date"] == "2026-01-06"
+    revenue.update(filed="2026-02-01", accn="late revenue", form="10-Q/A")
+    gaap["Revenues"]["units"]["USD"].append(revenue)
+    _, later = filing_snapshots(payload)
+    assert later.loc["2025-12-31", "net_profit_ratio"] == 10.
+    assert later.loc["2025-12-31", "publ_date"] == "2026-02-02"
+    assert later.loc["2025-12-31", "roa"] == 1.25
+
+
+def test_unverified_split_keeps_earlier_valuation_and_allows_new_share_disclosure():
+    payload = facts()
+    shares = payload["facts"]["dei"]["EntityCommonStockSharesOutstanding"]["units"]["shares"]
+    shares.append({"end": "2026-02-03", "filed": "2026-02-04", "val": 400, "form": "10-Q", "accn": "new shares"})
+    prices = pd.DataFrame({"close": [100., 25., 25.], "volume": [10., 40., 40.]}, index=pd.to_datetime(["2026-02-01", "2026-02-03", "2026-02-05"]))
+    splits = pd.Series([4.], index=pd.to_datetime(["2026-02-03"]))
+    splits.attrs["unverified_dates"] = ["2026-02-03"]
+    valuation, _ = valuation_from_facts(payload, prices, splits)
+    assert valuation.index.tolist() == list(prices.index[[0, 2]])
+    assert valuation.pe_ttm.tolist() == pytest.approx([100., 100.])
+
+
+def test_issuer_fundamentals_allow_classes_while_valuations_require_class_shares(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from simtradedata.fetchers.sec_facts import SecFactsFetcher
+    monkeypatch.setattr("yfinance.Ticker", lambda symbol: SimpleNamespace(info={"symbol": symbol, "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"}))
+    fetcher = SecFactsFetcher(tmp_path)
+    fetcher.mapping = {"fields": ["cik", "ticker"], "data": [[123, "GOOG"], [123, "GOOGL"]]}
+    monkeypatch.setattr(fetcher, "_get", lambda *a: facts())
+    assert not fetcher.fetch_fundamentals("GOOGL.US").empty
+    with pytest.raises(ValueError, match="share classes"):
+        fetcher.cik_for_symbol("GOOGL.US")
+
+
+def test_concurrent_json_writes_use_independent_temporaries(tmp_path, monkeypatch):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Barrier
+    from simtradedata.fetchers.sec_facts import _write_json
+    barrier = Barrier(2)
+    write = Path.write_text
+
+    def synchronize(path, *args, **kwargs):
+        result = write(path, *args, **kwargs)
+        if path.suffix == ".tmp":
+            barrier.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(Path, "write_text", synchronize)
+    target = tmp_path / "shared.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda value: _write_json(target, {"value": value}), [1, 2]))
+    assert json.loads(target.read_text())["value"] in (1, 2)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("kind", ["facts", "quote"])
+def test_concurrent_fetchers_publish_consistent_cache_pairs(tmp_path, monkeypatch, kind):
+    import json
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from simtradedata.fetchers import sec_facts
+    calls = []
+    fetchers = [sec_facts.SecFactsFetcher(tmp_path) for _ in range(2)]
+
+    def provider(*args, **kwargs):
+        calls.append(True)
+        time.sleep(0.05)
+        payload = {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"} if kind == "quote" else {"value": 1}
+        return SimpleNamespace(info=payload, content=json.dumps(payload).encode(), json=lambda: payload, raise_for_status=lambda: None)
+
+    if kind == "quote":
+        monkeypatch.setattr(sec_facts.yf, "Ticker", provider)
+        for fetcher in fetchers:
+            fetcher.mapping = {"fields": ["cik", "ticker"], "data": [[123, "TEST"]]}
+        def operation(fetcher):
+            return fetcher.cik_for_symbol("TEST.US")
+        path = tmp_path / "TEST.US.quote.json"
+    else:
+        monkeypatch.setattr(sec_facts.requests, "get", provider)
+        def operation(fetcher):
+            return fetcher._get("https://example.test/facts", "facts.json")
+        path = tmp_path / "facts.json"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(operation, fetchers))
+    assert results[0] == results[1]
+    assert len(calls) == 1
+    assert sec_facts._cached_payload(path, path.with_suffix(".receipt.json")) is not None
+
+
+@pytest.mark.parametrize("kind", ["facts", "quote"])
+def test_cache_rejects_paths_outside_its_store_before_network_or_writes(tmp_path, monkeypatch, kind):
+    from simtradedata.fetchers import sec_facts
+    fetcher = sec_facts.SecFactsFetcher(tmp_path / "cache")
+    monkeypatch.setattr(sec_facts.requests, "get", lambda *a, **k: pytest.fail("invalid cache path reached provider"))
+    monkeypatch.setattr(sec_facts.yf, "Ticker", lambda *a, **k: pytest.fail("invalid symbol reached provider"))
+    with pytest.raises(ValueError, match="cache directory"):
+        if kind == "facts":
+            fetcher._get("https://example.test/facts", "../outside.json")
+        else:
+            fetcher.cik_for_symbol("../OUTSIDE.US")
+    assert list((tmp_path / "cache").iterdir()) == []
+    assert [path.name for path in tmp_path.iterdir()] == ["cache"]
 
 
 def test_durable_provenance_survives_unreadable_sidecar(repair_inputs, monkeypatch):
@@ -508,7 +792,7 @@ def test_sec_cached_quote_identity_is_hash_verified(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
     from simtradedata.fetchers.sec_facts import SecFactsFetcher
-    info = {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY"}
+    info = {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"}
     requests = []
     def ticker(symbol):
         requests.append(symbol)
@@ -517,7 +801,10 @@ def test_sec_cached_quote_identity_is_hash_verified(tmp_path, monkeypatch):
     fetcher = SecFactsFetcher(tmp_path)
     fetcher.mapping = {"fields": ["cik", "ticker"], "data": [[123, "TEST"]]}
     assert fetcher.cik_for_symbol("TEST.US") == 123
-    (tmp_path / "TEST.US.quote.json").write_text(json.dumps({**info, "currency": "EUR"}))
+    path = tmp_path / "TEST.US.quote.json"
+    original = path.read_bytes()
+    path.write_text(json.dumps(info, indent=2) + "\n")
+    assert path.read_bytes() != original
     assert fetcher.cik_for_symbol("TEST.US") == 123
     assert requests == ["TEST", "TEST"]
 
@@ -526,7 +813,7 @@ def test_invalid_identity_is_not_cached_and_can_recover(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from simtradedata.fetchers.sec_facts import SecFactsFetcher
     replies = [{"symbol": "TEST", "currency": "USD"},
-               {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY"}]
+               {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"}]
     calls = []
     def ticker(symbol):
         calls.append(symbol)
@@ -549,13 +836,16 @@ def test_malformed_quote_receipts_are_cache_misses(tmp_path, monkeypatch, receip
     calls = []
     def ticker(symbol):
         calls.append(symbol)
-        return SimpleNamespace(info={"symbol": symbol, "currency": "USD", "quoteType": "EQUITY"})
+        return SimpleNamespace(info={"symbol": symbol, "currency": "USD", "quoteType": "EQUITY", "longName": "Test Common Stock"})
     monkeypatch.setattr("yfinance.Ticker", ticker)
     fetcher = SecFactsFetcher(tmp_path)
     fetcher.mapping = {"fields": ["cik", "ticker"], "data": [[123, "TEST"]]}
-    (tmp_path / "TEST.US.quote.receipt.json").write_text(receipt)
+    assert fetcher.cik_for_symbol("TEST.US") == 123
     assert fetcher.cik_for_symbol("TEST.US") == 123
     assert calls == ["TEST"]
+    (tmp_path / "TEST.US.quote.receipt.json").write_text(receipt)
+    assert fetcher.cik_for_symbol("TEST.US") == 123
+    assert calls == ["TEST", "TEST"]
 
 
 @pytest.mark.parametrize("retrieved", [None, "2000-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"])
@@ -578,6 +868,272 @@ def test_import_time_does_not_refresh_source_cache(tmp_path, monkeypatch, retrie
     monkeypatch.setattr("simtradedata.fetchers.sec_facts.time.sleep", lambda _: None)
     assert SecFactsFetcher(tmp_path)._get("https://example.test/tickers", "tickers.json") == {"fresh": True}
     assert calls == ["https://example.test/tickers"]
+
+
+@pytest.mark.parametrize("name,verified", [
+    ("Test Common Stock", True), ("Test Ordinary Shares", True),
+    ("Amarin Corporation plc", False),
+    ("Amarin - American Depositary Shares representing 20 Ordinary Shares", False),
+    ("Test ADR Common Stock", False), ("Test Preferred Stock", False),
+    ("Preferred Bank - Common Stock", True), ("Unit Corporation - Common Stock", True),
+])
+def test_ordinary_unit_requires_explicit_non_depositary_evidence(name, verified):
+    from simtradedata.fetchers.sec_facts import ordinary_share_unit
+    assert ordinary_share_unit({"longName": name}) is verified
+
+
+def test_official_directory_preserves_na_ticker_and_skips_footer():
+    from simtradedata.fetchers.sec_facts import security_names
+    raw = b"Nasdaq Traded|Symbol|Security Name\nY|NA|Nano Labs - Ordinary Shares\nFile Creation Time: 12032026||\n"
+    assert security_names(raw) == {"NA": "Nano Labs - Ordinary Shares"}
+
+
+@pytest.mark.parametrize("directory_name", [None, "Test Ordinary Shares", "Test ADS representing 20 Ordinary Shares"])
+def test_bulk_unknown_units_keep_fundamentals_without_valuations(repair_inputs, directory_name):
+    import json
+    from scripts.repair_us_valuation import rebuild
+    database, archive, mapping, quotes, output = repair_inputs
+    path = quotes / "batch-0000.json"
+    payload = json.loads(path.read_text())
+    payload["quoteResponse"]["result"][0]["longName"] = "Amarin Corporation plc"
+    path.write_text(json.dumps(payload))
+    directory = None
+    if directory_name is not None:
+        directory = output.parent / "nasdaq.txt"
+        directory.write_text("Symbol|Security Name\nTEST|" + directory_name + "\n")
+    rebuild(database, archive, mapping, quotes, output, security_directory=directory)
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT count(*) FROM fundamentals").fetchone()[0] > 0
+        assert writer.conn.execute("SELECT count(*) FROM valuation").fetchone()[0] == (1 if directory_name == "Test Ordinary Shares" else 0)
+    report = json.loads((output / "result.json").read_text())
+    if directory_name != "Test Ordinary Shares":
+        assert any("quote unit not verified" in row["reason"] for row in report["unresolved"])
+
+
+@pytest.mark.parametrize("name", ["Test Common Stock", "Test ADS representing 20 Ordinary Shares"])
+def test_live_units_use_the_same_evidence_and_preserve_ratios(tmp_path, monkeypatch, name):
+    from types import SimpleNamespace
+    from simtradedata.fetchers.sec_facts import SecFactsFetcher
+    quote = {"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY", "longName": "Amarin Corporation plc"}
+    monkeypatch.setattr("yfinance.Ticker", lambda _: SimpleNamespace(info=quote))
+    fetcher = SecFactsFetcher(tmp_path)
+    fetcher.mapping = {"fields": ["cik", "ticker"], "data": [[123, "TEST"]]}
+    monkeypatch.setattr(fetcher, "_get", lambda url, filename, **kwargs: {"TEST": name} if filename == "securities.txt" else facts())
+    prices = pd.DataFrame({"close": [100.], "volume": [10.]}, index=pd.to_datetime(["2026-01-06"]))
+    fundamentals, valuation = fetcher.fetch_stock_detail("TEST.US", prices, None)
+    assert not fundamentals.empty
+    assert valuation.empty is ("ADS" in name)
+
+
+def test_in_memory_ticker_map_refreshes_after_disk_receipt_expires(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+    from simtradedata.fetchers.sec_facts import SecFactsFetcher, SEC_TICKERS_URL
+    first = {"fields": ["cik", "ticker"], "data": [[123, "TEST"]]}
+    next_map = {"fields": ["cik", "ticker"], "data": [[456, "TEST"]]}
+    path = tmp_path / "tickers.json"
+    path.write_text(json.dumps(first))
+    receipt = path.with_suffix(".receipt.json")
+    receipt.write_text(json.dumps({"url": SEC_TICKERS_URL, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                   "retrieved_at_utc": pd.Timestamp.now(tz="UTC").isoformat()}))
+    monkeypatch.setattr("yfinance.Ticker", lambda _: SimpleNamespace(info={"symbol": "TEST", "currency": "USD", "quoteType": "EQUITY"}))
+    monkeypatch.setattr("simtradedata.fetchers.sec_facts.time.sleep", lambda _: None)
+    requests = []
+    def get(url, **kwargs):
+        requests.append(url)
+        return SimpleNamespace(content=json.dumps(next_map).encode(), json=lambda: next_map, raise_for_status=lambda: None)
+    monkeypatch.setattr("simtradedata.fetchers.sec_facts.requests.get", get)
+    fetcher = SecFactsFetcher(tmp_path)
+    assert fetcher.cik_for_symbol("TEST.US") == 123
+    meta = json.loads(receipt.read_text())
+    meta["retrieved_at_utc"] = "2000-01-01T00:00:00+00:00"
+    receipt.write_text(json.dumps(meta))
+    assert fetcher.cik_for_symbol("TEST.US") == 456
+    assert requests == [SEC_TICKERS_URL]
+
+
+@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize("age_hours", [0, 24])
+def test_publication_resume_preserves_only_newer_valid_identity_pairs(repair_inputs, monkeypatch, valid, age_hours):
+    import hashlib
+    import json
+    from scripts import repair_us_valuation
+    database, archive, mapping, quotes, output = repair_inputs
+    publish = repair_us_valuation._publish_repair
+    monkeypatch.setattr(repair_us_valuation, "_publish_repair", lambda *args: (_ for _ in ()).throw(OSError("delayed")))
+    with pytest.raises(OSError):
+        repair_us_valuation.rebuild(database, archive, mapping, quotes, output)
+    monkeypatch.setattr(repair_us_valuation, "_publish_repair", publish)
+    cache = database.parent / "us_facts"
+    cache.mkdir(exist_ok=True)
+    path = cache / "CIK0000000123.json"
+    new = dict(facts(), cik=123, fresh=True)
+    path.write_text(json.dumps(new))
+    receipt = path.with_suffix(".receipt.json")
+    receipt.write_text(json.dumps({"url": "https://data.sec.gov/api/xbrl/companyfacts/CIK0000000123.json",
+                                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest() if valid else "invalid",
+                                  "retrieved_at_utc": (pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=age_hours)).isoformat()}))
+    before = path.read_bytes(), receipt.read_bytes()
+    repair_us_valuation.publish_repair(database, output)
+    if valid:
+        assert (path.read_bytes(), receipt.read_bytes()) == before
+    else:
+        assert path.read_bytes() == (output / "staged" / path.name).read_bytes()
+
+
+@pytest.mark.parametrize("method", ["full", "delta"])
+@pytest.mark.parametrize("middle_close,middle_volume,expected", [(0., 100, 25.), (25., 0, 25.)])
+def test_split_reference_close_and_date_advance_together(tmp_path, method, middle_close, middle_volume, expected):
+    dates = pd.to_datetime(["2026-01-05", "2026-01-06", "2026-01-07"])
+    output = tmp_path / "quotes"
+    output.mkdir()
+    with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [100., middle_close, 25.], "volume": [100, middle_volume, 100]}, index=dates))
+        writer.write_exrights("TEST.US", pd.DataFrame({"allotted_ps": [3.]}, index=dates[1:2]))
+        if method == "full":
+            writer._export_stocks_batch(output, market="us")
+        else:
+            writer._export_delta_stocks_table(output, "2026-01-01", "2026-01-07", market="us")
+    assert pd.read_parquet(output / "TEST.US.parquet").preclose.iloc[-1] == expected
+
+
+@pytest.mark.parametrize("method", ["full", "delta"])
+@pytest.mark.parametrize("retained_quote", [False, True])
+def test_valuation_asof_never_uses_excluded_quotes(tmp_path, method, retained_quote):
+    output = tmp_path / "valuation"
+    output.mkdir()
+    with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-22"])))
+        writer.write_exrights("TEST.US", pd.DataFrame({"allotted_ps": [3.], "bonus_ps": [1.]}, index=pd.to_datetime(["2026-06-22"])))
+        writer.write_valuation("TEST.US", pd.DataFrame({"total_shares": [100.]}, index=pd.to_datetime(["2026-06-23"])))
+        if retained_quote:
+            writer.write_market_data("TEST.US", pd.DataFrame({"close": [30.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        if method == "full":
+            writer._export_valuation_batch(output, market="us")
+        else:
+            writer._export_delta_valuation_table(output, "2026-06-21", "2026-06-23", market="us")
+    path = output / "TEST.US.parquet"
+    if retained_quote:
+        assert pd.read_parquet(path).total_value.iloc[0] == 3000.
+    else:
+        assert not path.exists()
+
+
+def test_full_market_export_preserves_previous_package_on_supplement_failure(tmp_path, monkeypatch):
+    from simtradedata import etf_research
+    destination = tmp_path / "published"
+    destination.mkdir()
+    (destination / "manifest.json").write_text("old verified package")
+    (destination / "stocks").mkdir()
+    (destination / "stocks" / "old.parquet").write_bytes(b"old prices")
+    before = {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()}
+    def corrupt(*args):
+        raise ValueError("ETF dataset corrupt")
+    monkeypatch.setattr(etf_research, "export", corrupt)
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.write_market_data("600000.SS", pd.DataFrame({"close": [10.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        writer.write_benchmark(pd.DataFrame({"date": pd.to_datetime(["2015-01-01", "2026-06-23"]),
+                                           "open": [3000., 4000.], "high": [3010., 4010.],
+                                           "low": [2990., 3990.], "close": [3000., 4000.], "volume": [100, 100]}))
+        with pytest.raises(ValueError, match="ETF dataset corrupt"):
+            writer.export_to_parquet(str(destination))
+    assert {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()} == before
+
+
+def test_full_us_export_rejects_scope_mutated_by_progress_callback(tmp_path):
+    destination = tmp_path / "published"
+    with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [100., 25.], "volume": [100, 100]}, index=pd.to_datetime(["2026-06-19", "2026-06-23"])))
+        writer.export_to_parquet(str(destination), market="us")
+        before = {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()}
+        baseline = writer.conn.execute("SELECT * FROM _us_export_baselines").fetchall()
+        def mutate(stage, progress):
+            if stage == "stocks" and progress == 1:
+                writer.write_exrights("TEST.US", pd.DataFrame({"allotted_ps": [3.], "bonus_ps": [1.]}, index=pd.to_datetime(["2026-06-22"])))
+        with pytest.raises(ValueError, match="scope changed during export"):
+            writer.export_to_parquet(str(destination), market="us", progress_callback=mutate)
+        assert writer.conn.execute("SELECT * FROM _us_export_baselines").fetchall() == baseline
+    assert {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()} == before
+
+
+def test_issuer_fundamentals_survive_ambiguous_common_classes(repair_inputs):
+    import json
+    from scripts.repair_us_valuation import rebuild
+    database, archive, mapping, quotes, output = repair_inputs
+    mapping.write_text(json.dumps({"fields": ["cik", "ticker"], "data": [[123, "TEST"], [123, "TESTA"]]}))
+    rebuild(database, archive, mapping, quotes, output)
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT count(*) FROM fundamentals").fetchone()[0] > 0
+        assert writer.conn.execute("SELECT count(*) FROM valuation").fetchone()[0] == 0
+
+
+def test_revised_annual_does_not_subtract_an_old_reporting_basis():
+    from simtradedata.fetchers.sec_facts import _derive_quarters
+    start, q3, year = pd.to_datetime(["2025-01-01", "2025-09-30", "2025-12-31"])
+    periods = {(start, q3): 90., (start, year): 85.}
+    result = _derive_quarters(periods, {(start, q3): "old", (start, year): "amendment"})
+    assert (pd.Timestamp("2025-10-01"), year) not in result
+    periods[start, q3] = 75.
+    result = _derive_quarters(periods, {(start, q3): "amendment", (start, year): "amendment"})
+    assert result[pd.Timestamp("2025-10-01"), year] == 10.
+
+
+def test_full_export_rejects_new_bar_from_metadata_callback(tmp_path):
+    with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        def mutate(stage, progress):
+            if stage == "metadata":
+                writer.write_market_data("TEST.US", pd.DataFrame({"close": [26.], "volume": [100]}, index=pd.to_datetime(["2026-06-24"])))
+        with pytest.raises(ValueError, match="coverage changed"):
+            writer.export_to_parquet(str(tmp_path / "package"), market="us", progress_callback=mutate)
+        assert not (tmp_path / "package").exists()
+        assert writer.conn.execute("SELECT count(*) FROM _us_export_baselines").fetchone()[0] == 0
+
+
+def test_delta_uses_one_snapshot_when_another_connection_changes_scope(tmp_path, monkeypatch):
+    import duckdb
+    import json
+    database = tmp_path / "us.duckdb"
+    with DuckDBWriter(str(database)) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [100.], "volume": [100]}, index=pd.to_datetime(["2026-06-19"])))
+        writer.export_to_parquet(str(tmp_path / "base"), market="us")
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        original = writer._export_delta_table
+        with duckdb.connect(str(database)) as concurrent:
+            def change_after_stocks(table, *args, **kwargs):
+                result = original(table, *args, **kwargs)
+                if table == "stocks":
+                    concurrent.execute("INSERT INTO exrights(symbol,date,allotted_ps,bonus_ps) VALUES ('TEST.US','2026-06-22',3,1)")
+                return result
+            monkeypatch.setattr(writer, "_export_delta_table", change_after_stocks)
+            writer.export_delta(str(tmp_path / "delta"), "2026-06-19", "2026-06-23", market="us")
+        scope = json.loads((tmp_path / "delta/metadata/us_history_cutoffs.json").read_text())
+        assert scope == {"TEST.US": None}
+        stored = json.loads(writer.conn.execute("SELECT history FROM _us_export_baselines WHERE version='2026-06-23'").fetchone()[0])
+        assert stored == scope
+        with pytest.raises(ValueError, match="full baseline"):
+            writer.export_delta(str(tmp_path / "next"), "2026-06-23", "2026-06-24", market="us")
+
+
+def test_full_export_coverage_ignores_another_connections_new_bar(tmp_path):
+    import duckdb
+    import json
+    database = tmp_path / "us.duckdb"
+    with DuckDBWriter(str(database)) as writer:
+        writer.write_market_data("TEST.US", pd.DataFrame({"close": [25.], "volume": [100]}, index=pd.to_datetime(["2026-06-23"])))
+        with duckdb.connect(str(database)) as concurrent:
+            def add_bar(stage, progress):
+                if stage == "metadata":
+                    concurrent.execute("INSERT INTO stocks(symbol,date,close,volume) VALUES ('TEST.US','2026-06-24',26,100)")
+            writer.export_to_parquet(str(tmp_path / "package"), market="us", progress_callback=add_bar)
+        manifest = json.loads((tmp_path / "package/manifest.json").read_text())
+        version = pd.read_parquet(tmp_path / "package/metadata/version.parquet").iloc[0].version
+        quotes = pd.read_parquet(tmp_path / "package/stocks/TEST.US.parquet")
+        assert manifest["version"] == version == "2026-06-23"
+        assert quotes.date.max() == pd.Timestamp("2026-06-23")
+        assert writer.get_max_date("stocks") == "2026-06-24"
+        assert writer.conn.execute("SELECT version::VARCHAR FROM _us_export_baselines").fetchall() == [("2026-06-23",)]
 
 
 def test_receipt_write_failure_preserves_valid_json(tmp_path, monkeypatch):
@@ -678,7 +1234,7 @@ def test_combined_cash_share_action_is_withheld_until_new_disclosed_shares():
     splits = pd.Series([1.319], index=pd.to_datetime(["2026-01-07"]))
     splits.attrs["unverified_dates"] = [pd.Timestamp("2026-01-07")]
     valuation, _ = valuation_from_facts(payload, prices, splits)
-    assert valuation.index.min() == pd.Timestamp("2026-01-10")
+    assert valuation.index.tolist() == list(prices.index[[0, 4, 5, 6]])
     assert valuation.total_shares.tolist() == [100.] * len(valuation)
 
 

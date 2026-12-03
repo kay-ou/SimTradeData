@@ -93,6 +93,7 @@ def export_delta(
     base_version: str,
     target_version: str | None = None,
     market: str = "cn",
+    base_history_id: str | None = None,
 ) -> None:
     print("=" * 70)
     print(f"SimTradeData Delta Export  [{market.upper()}]")
@@ -113,6 +114,7 @@ def export_delta(
             base_version=base_version,
             target_version=target_version,
             market=market,
+            base_history_id=base_history_id,
         )
         print(f"\nDone! -> {output_dir}")
     finally:
@@ -145,10 +147,15 @@ def main():
         "--target-version", type=str, default=None,
         help="Target version for delta export, inclusive (default: latest stock date)",
     )
+    parser.add_argument(
+        "--base-history-id", help="US history_id from the installed package manifest; required after a same-date scope repair",
+    )
     args = parser.parse_args()
 
     if args.delta and not args.base_version:
         parser.error("--base-version is required when --delta is used")
+    if args.base_history_id and (not args.delta or args.market != "us"):
+        parser.error("--base-history-id requires --delta --market us")
     if not args.delta and args.target_version:
         parser.error("--target-version can only be used with --delta")
 
@@ -163,6 +170,7 @@ def main():
             base_version=args.base_version,
             target_version=args.target_version,
             market=args.market,
+            base_history_id=args.base_history_id,
         )
     else:
         export_to_parquet(db_path, output_dir, market=args.market)

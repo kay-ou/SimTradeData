@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
@@ -24,6 +25,8 @@ from simtradedata.config.field_mappings import (
     benchmark_history_ok,
 )
 from simtradedata.config.mootdx_finvalue_map import FULL_FUNDAMENTAL_FIELDS
+from simtradedata.utils.directory_publication import directory_publication, recover_directory
+from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.utils.paths import DUCKDB_PATH, safe_rmtree
 from simtradedata.validators.data_validator import DataQualityError, validate_before_write
 from simtradedata.web.daily_categories import ETF_SYMBOL_PATTERN, NON_TRADING_ETF_CODES, is_exchange_etf
@@ -627,7 +630,7 @@ class DuckDBWriter:
                 """)
                 logger.info("Added fundamentals column %s", column)
 
-        for column in ("roa_derived", "roa_ttm_derived", "roa_unverified"):
+        for column in ("roa_derived", "roa_ttm_derived", "roa_unverified", "roe_ttm_derived"):
             if column not in column_names:
                 self.conn.execute(f"ALTER TABLE fundamentals ADD COLUMN {column} BOOLEAN")
 
@@ -1095,7 +1098,7 @@ class DuckDBWriter:
         columns = _FUNDAMENTAL_WRITE_COLUMNS
         available = [c for c in columns if c in df.columns]
         df = df[available]
-        for field in ("roa", "roa_ttm"):
+        for field in ("roa", "roa_ttm", "roe_ttm"):
             if field in df.columns:
                 df[field + "_derived"] = False
 
@@ -1564,13 +1567,33 @@ class DuckDBWriter:
         delta exports to avoid full-table window function recomputation).
         """
         symbol_filter = ""
-        sub_where = "WHERE roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE OR roa_unverified=TRUE"
+        sub_where = ""
         if symbols:
             symbols_clause = self._symbols_in_clause(symbols)
             symbol_filter = f"AND symbol IN ({symbols_clause})"
-            sub_where = f"WHERE fundamentals.symbol IN ({symbols_clause}) AND (roe IS NOT NULL OR roa IS NOT NULL OR roa_ttm_derived=TRUE OR roa_unverified=TRUE)"
+            sub_where = f"WHERE fundamentals.symbol IN ({symbols_clause})"
 
         self._restore_legacy_roa(symbol_filter)
+
+        # Old databases did not distinguish supplied and calculated ROE TTM.
+        # Preserve those unclassified values for audit before replacing them
+        # with an explicitly derived average. Reimported source values are FALSE.
+        legacy = self.conn.execute(f"""SELECT symbol,date,roe_ttm FROM fundamentals
+            WHERE roe_ttm_derived IS NULL AND roe_ttm IS NOT NULL {symbol_filter}""").fetchdf()
+        if not legacy.empty:
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS _legacy_roe_ttm_audit (
+                symbol VARCHAR, date DATE, roe_ttm DOUBLE,
+                reason VARCHAR DEFAULT 'unclassified legacy value',
+                PRIMARY KEY(symbol,date))""")
+            self.conn.register("_legacy_roe_ttm", legacy)
+            try:
+                self.conn.execute("""INSERT OR IGNORE INTO _legacy_roe_ttm_audit(symbol,date,roe_ttm)
+                    SELECT * FROM _legacy_roe_ttm""")
+                self.conn.execute("""UPDATE fundamentals f SET roe_ttm=NULL,roe_ttm_derived=TRUE
+                    FROM _legacy_roe_ttm old WHERE f.symbol=old.symbol AND f.date=old.date""")
+                self._record_symbol_changes("fundamentals", legacy)
+            finally:
+                self.conn.unregister("_legacy_roe_ttm")
 
         # Convert percent debt/equity into a ratio before deriving missing ROA.
         self.conn.execute(f"""
@@ -1596,7 +1619,7 @@ class DuckDBWriter:
         self.conn.execute(f"""
             UPDATE fundamentals f
             SET
-                roe_ttm = sub.roe_ttm
+                roe_ttm = sub.roe_ttm, roe_ttm_derived = TRUE
             FROM (
                 SELECT
                     symbol, date,
@@ -1611,7 +1634,7 @@ class DuckDBWriter:
             ) sub
             WHERE f.symbol = sub.symbol
               AND f.date = sub.date
-              AND f.roe_ttm IS NULL
+              AND (f.roe_ttm IS NULL OR f.roe_ttm_derived=TRUE)
               {outer_symbol_filter}
         """)
 
@@ -1647,9 +1670,48 @@ class DuckDBWriter:
     # Export to Parquet
     # ========================================
 
+    def _validate_export_directory(self, output_path: Path) -> None:
+        """Reject destinations that could remove the live DB or its source stores."""
+        target, database = output_path.resolve(), self.db_path.resolve()
+        if target == database or target in database.parents:
+            raise ValueError("Export directory overlaps the source database")
+        for name in ("etf_research", "us_facts", "mootdx_financial", "tmp_duckdb"):
+            source = (self.db_path.parent / name).resolve()
+            if target == source or target in source.parents or source in target.parents:
+                raise ValueError("Export directory overlaps a source or temporary data store")
+
     def export_to_parquet(self, output_dir: str, market: str = "cn", progress_callback=None) -> None:
+        """Prepare a complete package before replacing the installed export."""
+        target = Path(output_dir)
+        self._validate_export_directory(target)
+        if target.exists() and not target.is_dir():
+            raise ValueError("Export target must be a directory")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with ProcessLock(str(target.parent / ("." + target.name + ".export.lock")), exit_on_contention=False), \
+                tempfile.TemporaryDirectory(prefix=".market-export-", dir=target.parent) as staging:
+            recover_directory(target)
+            prepared = Path(staging) / "package"
+            self.begin()
+            try:
+                history = self._us_export_history() if market == "us" else None
+                coverage = self._stock_coverage(market)
+                self._prepare_full_export(str(prepared), market, progress_callback)
+                if market == "us" and history != self._us_export_history():
+                    raise ValueError("US history scope changed during export; retry the full export")
+                if coverage != self._stock_coverage(market):
+                    raise ValueError("Stock coverage changed during export; retry the full export")
+                with directory_publication(prepared, target):
+                    if market == "us":
+                        self._record_us_export_history(coverage[1], history)
+                    self.commit()
+            except BaseException:
+                self.rollback()
+                raise
+
+    def _prepare_full_export(self, output_dir: str, market: str = "cn", progress_callback=None) -> None:
         """Export all data to PTrade Parquet format"""
         output_path = Path(output_dir)
+        self._validate_export_directory(output_path)
 
         # Guardrail: cap DuckDB memory so oversized queries spill to disk
         # instead of exhausting the host (the 7GB customer box crashed twice
@@ -1664,10 +1726,6 @@ class DuckDBWriter:
             # Compute derived fields before export
             if market == "cn":
                 self.compute_derived_fundamentals()
-
-            # Clean output directory to avoid mixing data from different markets
-            if output_path.exists():
-                safe_rmtree(output_path)
 
             for subdir in ["stocks", "exrights", "fundamentals", "valuation", "metadata"]:
                 (output_path / subdir).mkdir(parents=True, exist_ok=True)
@@ -1706,7 +1764,10 @@ class DuckDBWriter:
                 export_etf_research(self.db_path.parent, output_path)
             self._write_manifest(output_path, market=market)
             if market == "us":
-                self._record_us_export_history(self._stock_coverage(market)[1])
+                manifest_path = output_path / "manifest.json"
+                manifest = json.loads(manifest_path.read_text())
+                manifest["history_id"] = self._us_history_id(self._us_export_history())
+                manifest_path.write_text(json.dumps(manifest, indent=2))
 
             logger.info(f"Export complete: {output_path}")
         finally:
@@ -1716,14 +1777,42 @@ class DuckDBWriter:
             # connection anyway, so leave it.
 
     def export_delta(
+        self, output_dir: str, base_version: str, target_version: str | None = None,
+        market: str = "cn", base_history_id: str | None = None,
+    ) -> None:
+        target = Path(output_dir)
+        self._validate_export_directory(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with ProcessLock(str(target.parent / ("." + target.name + ".export.lock")), exit_on_contention=False), \
+                tempfile.TemporaryDirectory(prefix=".market-export-", dir=target.parent) as staging:
+            recover_directory(target)
+            prepared = Path(staging) / "package"
+            self.begin()
+            try:
+                history = self._us_export_history() if market == "us" else None
+                self._prepare_delta_export(str(prepared), base_version, target_version, market, base_history_id)
+                if market == "us" and history != self._us_export_history():
+                    raise ValueError("US history scope changed during delta export; retry the export")
+                manifest = json.loads((prepared / "manifest.json").read_text())
+                with directory_publication(prepared, target):
+                    if market == "us":
+                        self._record_us_export_history(manifest["target_version"], history)
+                    self.commit()
+            except BaseException:
+                self.rollback()
+                raise
+
+    def _prepare_delta_export(
         self,
         output_dir: str,
         base_version: str,
         target_version: str | None = None,
         market: str = "cn",
+        base_history_id: str | None = None,
     ) -> None:
         """Export changed rows for client-side delta merge."""
         output_path = Path(output_dir)
+        self._validate_export_directory(output_path)
         target_version = target_version or self.get_max_date("stocks")
         if not target_version:
             raise ValueError("target_version is required when stocks table is empty")
@@ -1734,7 +1823,7 @@ class DuckDBWriter:
             )
 
         if market == "us":
-            self._check_us_export_history(base_version)
+            self._check_us_export_history(base_version, base_history_id)
 
         self._restore_legacy_roa("")
 
@@ -1800,7 +1889,12 @@ class DuckDBWriter:
             raise ValueError("no changed rows for delta export")
 
         self._write_delta_version_file(metadata_dir, target_version, market)
-        for path in sorted(output_path.rglob("*.parquet")):
+        if market == "us":
+            (metadata_dir / "us_history_cutoffs.json").write_text(json.dumps(self._us_export_history(), sort_keys=True))
+        export_paths = list(output_path.rglob("*.parquet"))
+        if market == "us":
+            export_paths.append(metadata_dir / "us_history_cutoffs.json")
+        for path in sorted(export_paths):
             files.append({
                 "path": path.relative_to(output_path).as_posix(),
                 "sha256": self._sha256_file(path),
@@ -1817,33 +1911,46 @@ class DuckDBWriter:
             files=files,
         )
         if market == "us":
-            self._record_us_export_history(target_version)
+            manifest_path = output_path / "manifest.json"
+            manifest = json.loads(manifest_path.read_text())
+            manifest["history_id"] = self._us_history_id(self._us_export_history())
+            manifest_path.write_text(json.dumps(manifest, indent=2))
+
+    @staticmethod
+    def _us_history_id(history):
+        return hashlib.sha256(json.dumps(history, sort_keys=True).encode()).hexdigest()
 
     def _us_export_history(self):
-        rows = self.conn.execute("""SELECT s.symbol,MAX(a.date) FROM
-            (SELECT symbol,MAX(date) last_quote FROM stocks GROUP BY symbol) s
-            LEFT JOIN exrights a ON a.symbol=s.symbol AND a.date<=s.last_quote
+        rows = self.conn.execute("""WITH symbols AS (
+                SELECT symbol FROM stocks UNION SELECT symbol FROM exrights
+            ), quotes AS (SELECT symbol,MAX(date) last_quote FROM stocks GROUP BY symbol)
+            SELECT s.symbol,MAX(a.date) FROM symbols s
+            LEFT JOIN quotes q ON q.symbol=s.symbol
+            LEFT JOIN exrights a ON a.symbol=s.symbol AND a.date<=q.last_quote
                 AND a.allotted_ps!=0 AND a.bonus_ps!=0
             GROUP BY s.symbol ORDER BY s.symbol""").fetchall()
         return {symbol: str(cutoff) if cutoff else None for symbol, cutoff in rows}
 
-    def _record_us_export_history(self, version):
+    def _record_us_export_history(self, version, history=None):
         if not version:
             return
-        history = json.dumps(self._us_export_history(), sort_keys=True)
+        history = json.dumps(history if history is not None else self._us_export_history(), sort_keys=True)
         self.conn.execute("""INSERT INTO _us_export_baselines(version,history) VALUES (?::DATE,?)
             ON CONFLICT(version) DO UPDATE SET ambiguous=_us_export_baselines.ambiguous
-                OR _us_export_baselines.history!=EXCLUDED.history""", [version, history])
+                OR _us_export_baselines.history!=EXCLUDED.history,
+                history=EXCLUDED.history""", [version, history])
 
-    def _check_us_export_history(self, base_version):
+    def _check_us_export_history(self, base_version, base_history_id=None):
         installed = self.conn.execute("SELECT history,ambiguous FROM _us_export_baselines WHERE version=?::DATE",
                                       [base_version]).fetchone()
         current = self._us_export_history()
         if installed:
             previous = json.loads(installed[0])
-            changed = installed[1] or any(current.get(symbol) != cutoff for symbol, cutoff in previous.items())
+            identity_mismatch = (base_history_id != self._us_history_id(previous)
+                                 if base_history_id is not None else installed[1])
+            changed = identity_mismatch or any(current.get(symbol) != cutoff for symbol, cutoff in previous.items())
         else:
-            changed = any(cutoff is not None for cutoff in current.values())
+            changed = base_history_id is not None or any(cutoff is not None for cutoff in current.values())
         if changed:
             raise ValueError("US history scope differs from the installed baseline; a new full baseline is required before delta export")
 
@@ -2066,6 +2173,9 @@ class DuckDBWriter:
         price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
         active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
         reference_date = f"CASE WHEN {active_quote} THEN date END"
+        lag_close = (f"last_value(CASE WHEN {active_quote} THEN close END IGNORE NULLS) OVER "
+                     "(PARTITION BY symbol ORDER BY date ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)"
+                     if market == "us" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
         reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_stocks_export AS
@@ -2123,7 +2233,7 @@ class DuckDBWriter:
                 SELECT
                     symbol, date,
                     open, close, high, low,
-                    LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS lag_close,
+                    {lag_close} AS lag_close,
                     last_value({reference_date} IGNORE NULLS) OVER (
                         PARTITION BY symbol ORDER BY date
                         ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
@@ -2241,6 +2351,7 @@ class DuckDBWriter:
         )
         publication_filter = f"AND {_us_publication_date('f2')} BETWEEN f2.date AND v.date" if market == "us" else ""
         history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
+        quote_filter = _us_history_filter("stocks.symbol", "stocks.date") if market == "us" else ""
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_valuation_export AS
             WITH changed_val_symbols AS (
@@ -2251,7 +2362,7 @@ class DuckDBWriter:
                 v.date::TIMESTAMP_NS AS date,
                 {_valuation_enrich_select(market)}
             FROM valuation v
-            ASOF JOIN (SELECT symbol, date, close FROM stocks) s
+            ASOF JOIN (SELECT symbol, date, close FROM stocks WHERE TRUE {quote_filter}) s
                 ON v.symbol = s.symbol AND v.date >= s.date
             LEFT JOIN LATERAL (
                 SELECT total_shares, a_floats, roe, roe_ttm, roa, roa_ttm
@@ -2623,6 +2734,7 @@ class DuckDBWriter:
         chunk_size = 200
         publication_filter = f"AND {_us_publication_date('f2')} BETWEEN f2.date AND v.date" if market == "us" else ""
         history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
+        quote_filter = _us_history_filter("stocks.symbol", "stocks.date") if market == "us" else ""
         exported_count = 0
         for offset in range(0, len(symbols), chunk_size):
             chunk = symbols[offset:offset + chunk_size]
@@ -2635,7 +2747,7 @@ class DuckDBWriter:
                     v.date::TIMESTAMP_NS AS date,
                     {_valuation_enrich_select(market)}
                 FROM valuation v
-                ASOF JOIN (SELECT symbol, date, close FROM stocks WHERE symbol IN ({symbol_list})) s
+                ASOF JOIN (SELECT symbol, date, close FROM stocks WHERE symbol IN ({symbol_list}) {quote_filter}) s
                     ON v.symbol = s.symbol AND v.date >= s.date
                 LEFT JOIN LATERAL (
                     SELECT total_shares, a_floats, roe, roe_ttm, roa, roa_ttm
@@ -2697,6 +2809,9 @@ class DuckDBWriter:
         price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
         active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
         reference_date = f"CASE WHEN {active_quote} THEN date END"
+        lag_close = (f"last_value(CASE WHEN {active_quote} THEN close END IGNORE NULLS) OVER "
+                     "(PARTITION BY symbol ORDER BY date ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)"
+                     if market == "us" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
         reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         total_batches = (len(symbols) + batch_size - 1) // batch_size
         for offset in range(0, len(symbols), batch_size):
@@ -2754,7 +2869,7 @@ class DuckDBWriter:
                     SELECT
                         symbol, date,
                         open, close, high, low,
-                        LAG(close) OVER (PARTITION BY symbol ORDER BY date) AS lag_close,
+                        {lag_close} AS lag_close,
                         -- CN uses the last active date across suspensions;
                         -- US uses the last retained source quote, including zero volume.
                         last_value({reference_date} IGNORE NULLS) OVER (

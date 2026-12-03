@@ -104,3 +104,12 @@ def test_us_valuation_uses_filing_dates_and_includes_earlier_splits(monkeypatch,
     assert requests[0] < "2026-01-07"
     assert result.index.tolist() == [dates[1]]
     assert result.pe_ttm.iloc[0] == pytest.approx(100.)
+
+
+@pytest.mark.parametrize("source", ["sec", "yfinance"])
+def test_sec_fundamentals_do_not_use_yahoo_health_boundary(monkeypatch, source):
+    router = SmartRouter({"fundamentals": {"us": [source]}})
+    expected = pd.DataFrame({"roe": [10.]})
+    router._sec_facts = SimpleNamespace(fetch_fundamentals=lambda symbol: expected)
+    monkeypatch.setattr(router, "_get_fetcher", lambda _: pytest.fail("Yahoo health boundary must not gate SEC"))
+    assert router.get_fundamentals(symbol="AAPL.US") is expected

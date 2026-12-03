@@ -1,8 +1,6 @@
 """Rebuild US financials from an official SEC bulk snapshot, with a backup.
 
-Usage: python -m scripts.repair_us_valuation --facts-archive companyfacts.zip
-       --ticker-map company_tickers_exchange.json --quote-dir <Yahoo quote receipts>
-       --output <audit-directory>
+Usage: python -m scripts.repair_us_valuation --facts-archive companyfacts.zip --ticker-map company_tickers_exchange.json --quote-dir <Yahoo-quote-receipts> --output <audit-directory>
 The snapshot must be downloaded from SEC's documented XBRL bulk endpoint.
 """
 
@@ -15,12 +13,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import uuid
 import zipfile
 
 import duckdb
 import pandas as pd
 
-from simtradedata.fetchers.sec_facts import _write_json, valuation_from_facts
+from simtradedata.fetchers.sec_facts import _cached_payload, _valid_quote, _write_json, ordinary_share_unit, security_names, valuation_from_facts
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
@@ -43,7 +42,7 @@ def _fundamentals_in_window(fundamentals, first_date, last_date):
 
 
 def _stage(task):
-    symbol, cik, database, archive, output = task
+    symbol, cik, database, archive, output, share_unit_verified = task
     output = Path(output)
     with zipfile.ZipFile(archive) as source:
         raw = source.read(f"CIK{cik:010d}.json")
@@ -58,7 +57,7 @@ def _stage(task):
     prices = prices[prices.close.gt(0) & prices.volume.ge(0)]
     splits = pd.Series(actions.ratio.to_numpy(), index=pd.DatetimeIndex(actions.date))
     splits.attrs["unverified_dates"] = actions.loc[actions.bonus_ps.ne(0), "date"].tolist()
-    valuation, fundamentals = valuation_from_facts(payload, prices, splits)
+    valuation, fundamentals = valuation_from_facts(payload, prices if share_unit_verified else prices.iloc[:0], splits)
     fundamentals = _fundamentals_in_window(fundamentals, prices.index.min(), prices.index.max())
     valuation.to_parquet(output / f"{symbol}-valuation.parquet")
     fundamentals.to_parquet(output / f"{symbol}-fundamentals.parquet")
@@ -81,19 +80,45 @@ def _publish_repair(database, output, report):
         source = prepared / name
         if not source.is_file() or _sha(source) != digest:
             raise ValueError(f"Prepared artifact missing or hash mismatch: {source}")
-    for name, digest in sorted(artifacts.items()):
-        source = prepared / name
-        destination = cache / source.name
-        temporary = destination.with_suffix(destination.suffix + ".tmp")
-        subprocess.run(["cp", "--reflink=auto", str(source), str(temporary)], check=True)
-        if _sha(temporary) != digest:
-            raise ValueError(f"Prepared artifact changed during publication: {source}")
-        temporary.replace(destination)
+    payloads = {name.removesuffix(".receipt.json") + ".json" if name.endswith(".receipt.json") else name for name in artifacts}
+    for payload in sorted(payloads):
+        names = (payload, Path(payload).with_suffix(".receipt.json").name)
+        if any(name not in artifacts for name in names):
+            raise ValueError("Publication requires complete payload/receipt pairs")
+        path = cache / payload
+        with ProcessLock(str(path.with_suffix(path.suffix + ".lock")), blocking=True, exit_on_contention=False):
+            receipt_path = path.with_suffix(".receipt.json")
+            staged_receipt = json.loads((prepared / names[1]).read_text())
+            current = _cached_payload(path, receipt_path, staged_receipt.get("url"), max_age=None)
+            if isinstance(current, dict):
+                staged = json.loads((prepared / payload).read_text())
+                identity = "symbol" if payload.endswith(".quote.json") else "cik" if payload.startswith("CIK") else None
+                if identity == "symbol":
+                    same_identity = _valid_quote(current, payload.removesuffix(".quote.json")) and current.get(identity) == staged.get(identity)
+                elif identity == "cik":
+                    expected_cik = int(payload.removeprefix("CIK").removesuffix(".json"))
+                    same_identity = current.get("cik", expected_cik) == expected_cik and isinstance(current.get("facts"), dict)
+                else:
+                    same_identity = current.get("fields") == staged.get("fields") and isinstance(current.get("data"), list)
+                current_time = pd.Timestamp(json.loads(receipt_path.read_text())["retrieved_at_utc"])
+                staged_time = pd.Timestamp(staged_receipt.get("retrieved_at_utc"))
+                if same_identity and (pd.isna(staged_time) or current_time > staged_time):
+                    continue
+            for name in names:
+                source, destination = prepared / name, cache / name
+                temporary = destination.with_name(destination.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    subprocess.run(["cp", "--reflink=auto", str(source), str(temporary)], check=True)
+                    if _sha(temporary) != artifacts[name]:
+                        raise ValueError(f"Prepared artifact changed during publication: {source}")
+                    temporary.replace(destination)
+                finally:
+                    temporary.unlink(missing_ok=True)
     report["publication_status"] = "complete"
-    _write_json(Path(output) / "result.json", report)
-    _write_json(Path(database).parent / "us_financial_sources.json", report)
     with duckdb.connect(str(database)) as conn:
         conn.execute("UPDATE _us_repair_runs SET report=? WHERE run_path=?", [json.dumps(report), str(Path(output).resolve())])
+    _write_json(Path(output) / "result.json", report)
+    _write_json(Path(database).parent / "us_financial_sources.json", report)
     return report
 
 
@@ -110,13 +135,15 @@ def publish_repair(database, output):
         return _publish_repair(database, output, json.loads(stored[0]))
 
 
-def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=False, snapshot_time=None):
+def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=False, snapshot_time=None, security_directory=None):
     output = Path(output).resolve()
     if output.exists():
-        return publish_repair(database, output)
+        raise ValueError("Output already exists; use --resume-publication to publish a committed repair, or a new output directory for a new rebuild")
     quote_dir = Path(quote_dir)
     if not quote_dir.is_dir():
         raise ValueError("quote-dir must be an existing directory of Yahoo quote receipts")
+    directory_raw = Path(security_directory).read_bytes() if security_directory is not None else None
+    descriptions = security_names(directory_raw) if directory_raw is not None else {}
     quotes = {}
     for path in sorted(quote_dir.glob("batch-*.json")):
         try:
@@ -171,12 +198,17 @@ def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=Fal
         archive_snapshot = output / "companyfacts.zip"
         subprocess.run(["cp", "--reflink=auto", str(archive), str(archive_snapshot)], check=True)
         archive_sha = _sha(archive_snapshot)
+        if security_directory is not None:
+            (output / "nasdaqtraded.txt").write_bytes(directory_raw)
         report = dict(database=str(database), archive=str(Path(archive).resolve()), archive_sha256=archive_sha,
                       archive_snapshot=str(archive_snapshot), source_snapshot_at_utc=snapshot_time,
-                      ticker_map_sha256=hashlib.sha256(mapping_raw).hexdigest(), results=[], unresolved=[],
+                      ticker_map_sha256=hashlib.sha256(mapping_raw).hexdigest(),
+                      security_directory_sha256=hashlib.sha256(directory_raw).hexdigest() if security_directory is not None else None,
+                      results=[], unresolved=[],
                       method="SEC USD 10-K/10-Q facts; filing date + 1 day; latest disclosed shares adjusted for splits; 190-day maximum observation age",
                       limitations=["Common shares are disclosed counts, not an observed daily issuance history.",
                                    "Public float, non-USD accounts, ADR ratios and ambiguous share classes remain unknown.",
+                                   "Current ordinary-share descriptions do not verify all historical unit conversions.",
                                    "A full export is required after replacing the unverified historical dataset."])
         with ProcessLock(str(Path(database).parent / ".download_us.lock"), exit_on_contention=False):
             with duckdb.connect(str(database), read_only=True) as reader:
@@ -187,7 +219,7 @@ def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=Fal
                 symbols = [row[0] for row in reader.execute("SELECT DISTINCT symbol FROM stocks ORDER BY symbol").fetchall()]
                 report["before"] = {table: reader.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                                     for table in ("stocks", "valuation", "fundamentals")}
-                tasks = []
+                tasks, missing_quotes = [], []
                 with zipfile.ZipFile(archive_snapshot) as source:
                     names = set(source.namelist())
                 for symbol in symbols:
@@ -199,15 +231,25 @@ def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=Fal
                         reason = "ambiguous SEC issuer mapping"
                     elif not cik or f"CIK{cik:010d}.json" not in names:
                         reason = "no SEC companyfacts issuer mapping"
-                    elif groups[cik] != {ticker}:
-                        reason = "ambiguous common share classes"
+                    elif (ticker not in quotes or any(not isinstance(quotes[ticker].get(field), str)
+                            or not quotes[ticker][field].strip() for field in ("currency", "quoteType"))):
+                        missing_quotes.append(symbol)
+                        reason = "missing complete Yahoo quote receipt"
                     elif (quotes.get(ticker, {}).get("currency") != "USD"
                           or quotes.get(ticker, {}).get("quoteType") != "EQUITY"):
                         reason = "USD common-equity quote identity not verified"
                     if reason:
                         report["unresolved"].append(dict(symbol=symbol, reason=reason))
                     else:
-                        tasks.append((symbol, cik, str(database), str(archive_snapshot), str(stage)))
+                        unique_class = groups[cik] == {ticker}
+                        unit_verified = unique_class and ordinary_share_unit(quotes[ticker], descriptions.get(ticker))
+                        if not unique_class:
+                            report["unresolved"].append(dict(symbol=symbol, reason="ambiguous common share classes; issuer fundamentals retained"))
+                        if not unit_verified:
+                            report["unresolved"].append(dict(symbol=symbol, reason="ordinary share quote unit not verified; issuer fundamentals retained"))
+                        tasks.append((symbol, cik, str(database), str(archive_snapshot), str(stage), unit_verified))
+                if missing_quotes:
+                    raise ValueError("Missing complete Yahoo quote receipts for eligible issuers: " + ", ".join(missing_quotes))
                 with ProcessPoolExecutor(max_workers=4) as pool:
                     for number, result in enumerate(pool.map(_stage, tasks, chunksize=1), 1):
                         report["results"].append(result)
@@ -259,12 +301,14 @@ def rebuild(database, archive, ticker_map, quote_dir, output, *, allow_empty=Fal
                         writer.write_fundamentals(symbol, pd.read_parquet(stage / f"{symbol}-fundamentals.parquet"))
                     report["after"] = {table: writer.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                                        for table in ("stocks", "valuation", "fundamentals")}
-                    assert report["after"]["stocks"] == report["before"]["stocks"]
-                    assert report["after"]["valuation"] == sum(r["valuation_rows"] for r in report["results"])
-                    assert report["after"]["fundamentals"] == sum(r["fundamentals_rows"] for r in report["results"])
-                    assert writer.conn.execute("""SELECT count(*) FROM fundamentals
+                    if (report["after"]["stocks"] != report["before"]["stocks"]
+                            or report["after"]["valuation"] != sum(r["valuation_rows"] for r in report["results"])
+                            or report["after"]["fundamentals"] != sum(r["fundamentals_rows"] for r in report["results"])):
+                        raise ValueError("Financial replacement row counts do not match staged evidence")
+                    if writer.conn.execute("""SELECT count(*) FROM fundamentals
                         WHERE coalesce(TRY_CAST(publ_date AS DATE),try_strptime(publ_date,'%Y%m%d')::DATE) IS NULL
-                        OR coalesce(TRY_CAST(publ_date AS DATE),try_strptime(publ_date,'%Y%m%d')::DATE)<date""").fetchone()[0] == 0
+                        OR coalesce(TRY_CAST(publ_date AS DATE),try_strptime(publ_date,'%Y%m%d')::DATE)<date""").fetchone()[0]:
+                        raise ValueError("Financial replacement contains invalid publication dates")
                     writer.conn.execute("""CREATE TABLE IF NOT EXISTS _us_repair_runs (
                         run_path VARCHAR PRIMARY KEY,report VARCHAR NOT NULL,committed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )""")
@@ -297,6 +341,7 @@ if __name__ == "__main__":
     parser.add_argument("--facts-archive", type=Path)
     parser.add_argument("--ticker-map", type=Path)
     parser.add_argument("--quote-dir", type=Path)
+    parser.add_argument("--security-directory", type=Path, help="Official Nasdaq nasdaqtraded.txt snapshot for ordinary-share unit evidence")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--allow-empty", action="store_true", help="Explicitly permit replacing financial history with an empty result")
     parser.add_argument("--snapshot-time", help="Verified source retrieval time with timezone; unknown times are not treated as fresh cache entries")
@@ -308,4 +353,4 @@ if __name__ == "__main__":
         if not all((args.facts_archive, args.ticker_map, args.quote_dir)):
             parser.error("--facts-archive, --ticker-map and --quote-dir are required for a new repair")
         rebuild(args.database.resolve(), args.facts_archive.resolve(), args.ticker_map.resolve(), args.quote_dir, args.output,
-                allow_empty=args.allow_empty, snapshot_time=args.snapshot_time)
+                allow_empty=args.allow_empty, snapshot_time=args.snapshot_time, security_directory=args.security_directory)

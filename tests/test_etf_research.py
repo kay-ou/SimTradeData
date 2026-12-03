@@ -53,6 +53,116 @@ def fake_sources(monkeypatch, value=1.0):
     return calls
 
 
+@pytest.mark.parametrize("failure", ["parquet", "receipt", "publication"])
+def test_failed_export_refresh_preserves_entire_previous_package(tmp_path, monkeypatch, failure):
+    from pathlib import Path
+    fake_sources(monkeypatch)
+    research.update(tmp_path, ["513100.SS"])
+    output = tmp_path / "export"
+    research.export(tmp_path, output)
+    target = output / "etf_research"
+    before = {str(p.relative_to(target)): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    fake_sources(monkeypatch, value=2.0)
+    research.update(tmp_path, ["513100.SS"], force=True)
+    root = tmp_path / "etf_research"
+    manifest = research._manifest(root)
+    last = list(manifest["datasets"].values())[-1]
+    if failure == "parquet":
+        (root / last["path"]).write_bytes(b"corrupt last dataset")
+    elif failure == "receipt":
+        raw = root / "raw/late.txt"
+        raw.parent.mkdir(exist_ok=True)
+        raw.write_bytes(b"source")
+        metadata = raw.with_suffix(".txt.meta.json")
+        metadata.write_text(json.dumps({"sha256": "incorrect"}))
+        last["sources"] = [str(metadata.relative_to(root))]
+        (root / "manifest.json").write_text(json.dumps(manifest))
+    else:
+        original_rename = Path.rename
+
+        def fail_publish(path, destination):
+            if path.name == "etf_research" and path.parent.name.startswith(".etf-export-"):
+                raise OSError("injected publication failure")
+            return original_rename(path, destination)
+
+        monkeypatch.setattr(Path, "rename", fail_publish)
+    with pytest.raises((ValueError, OSError)):
+        research.export(tmp_path, output)
+    after = {str(p.relative_to(target)): p.read_bytes() for p in target.rglob("*") if p.is_file()}
+    assert after == before
+    assert not list(output.glob(".etf-export-*"))
+
+
+def test_successful_export_refresh_publishes_complete_new_package(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    research.update(tmp_path, ["513100.SS"])
+    output = tmp_path / "export"
+    research.export(tmp_path, output)
+    fake_sources(monkeypatch, value=2.0)
+    research.update(tmp_path, ["513100.SS"], force=True)
+    assert research.export(tmp_path, output) == 6
+    target = output / "etf_research"
+    manifest = json.loads((target / "manifest.json").read_text())
+    for record in manifest["datasets"].values():
+        assert research.hashlib.sha256((target / record["path"]).read_bytes()).hexdigest() == record["sha256"]
+    assert pd.read_parquet(target / "nav/513100.SS.parquet").close.tolist() == [2.0]
+    assert not list(output.glob(".etf-export-*"))
+
+
+@pytest.mark.parametrize("overlap", ["ancestor", "descendant"])
+def test_export_cannot_replace_a_tree_containing_the_live_store(tmp_path, monkeypatch, overlap):
+    fake_sources(monkeypatch)
+    data_dir = tmp_path / "etf_research/live"
+    data_dir.mkdir(parents=True)
+    (data_dir / "cn.duckdb").write_bytes(b"live database")
+    research.update(data_dir, ["513100.SS"])
+    before = {str(p.relative_to(data_dir)): p.read_bytes() for p in data_dir.rglob("*") if p.is_file()}
+    output = tmp_path if overlap == "ancestor" else data_dir / "etf_research/nested"
+    with pytest.raises(ValueError, match="数据源"):
+        research.export(data_dir, output)
+    assert {str(p.relative_to(data_dir)): p.read_bytes() for p in data_dir.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("name", ["../outside.html", "/outside.html", "..\\outside.html"])
+def test_source_cache_rejects_nonlocal_filenames_before_fetching(tmp_path, monkeypatch, name):
+    monkeypatch.setattr(research, "_response", lambda *a, **k: pytest.fail("invalid filename reached provider"))
+    client = research.SourceClient(tmp_path, "run")
+    with pytest.raises(ValueError, match="single path component"):
+        client.fetch("https://example.test/response", name)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("day", ["2026-11-23", "20261123/../outside", "20260230"])
+def test_h10_calendar_rejects_malformed_dates_before_fetching_archives(tmp_path, monkeypatch, day):
+    calendar = tmp_path / "calendar.json"
+    calendar.write_text(json.dumps([{"Months": [{"Dates": [day]}]}]))
+    monkeypatch.setattr(research, "ThreadPoolExecutor", lambda *a, **k: pytest.fail("invalid calendar reached workers"))
+    client = SimpleNamespace(fetch=lambda *a, **k: calendar)
+    with pytest.raises(ValueError):
+        research._fx(client, pd.Timestamp("2026-11-23"), "2026-01-01", lambda **event: None)
+
+
+def test_partial_unit_retries_and_recovers_newly_available_component(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    monkeypatch.setattr(research, "REFERENCE_UNITS", [])
+    available, calls = [False], []
+
+    def fund(client, symbol, cutoff, directory):
+        calls.append(symbol)
+        missing = [] if available[0] else ["reports/" + symbol]
+        result = [("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}), {"missing_datasets": missing}, "test")]
+        if available[0]:
+            result.append(("reports/" + symbol, pd.DataFrame({"date": [cutoff], "notice_id": ["one"], "title": ["report"]}), {}, "test"))
+        return result
+
+    monkeypatch.setattr(research, "_fund", fund)
+    assert research.update(tmp_path, ["513100.SS"])["failed_units"]
+    available[0] = True
+    assert not research.update(tmp_path, ["513100.SS"])["failed_units"]
+    assert calls == ["513100.SS", "513100.SS"]
+    assert research._manifest(tmp_path / "etf_research")["units"]["513100.SS"]["status"] == "ok"
+
+
 def test_existing_etf_universe_excludes_stocks_and_uses_core_when_uninitialized(
     tmp_path,
 ):
@@ -72,6 +182,10 @@ def test_existing_etf_universe_excludes_stocks_and_uses_core_when_uninitialized(
         ("2026-11-20 15:00", "2026-11-19"),
         ("2026-11-20 16:00", "2026-11-20"),
         ("2026-11-21 16:00", "2026-11-20"),
+        ("2025-10-01 16:00", "2025-09-30"),
+        ("2025-10-08 16:00", "2025-09-30"),
+        ("2025-10-09 15:00", "2025-09-30"),
+        ("2025-10-09 16:00", "2025-10-09"),
     ],
 )
 def test_default_date_tracks_current_china_time_without_fixed_research_cutoff(
@@ -86,6 +200,38 @@ def test_default_date_tracks_current_china_time_without_fixed_research_cutoff(
         ),
     )
     assert str(research.default_end_date().date()) == expected
+
+
+def test_history_merge_keeps_committed_local_revision_over_new_fallback(tmp_path):
+    from hashlib import sha256
+    root = tmp_path
+    old = pd.DataFrame({"date": pd.to_datetime(["2026-11-19"]), "close": [2.], "source": ["SimTradeData stocks 未复权日线"]})
+    path = root / "old.parquet"
+    old.to_parquet(path)
+    previous = {"path": path.name, "sha256": sha256(path.read_bytes()).hexdigest()}
+    new = pd.DataFrame({"date": pd.to_datetime(["2026-11-19", "2026-11-20"]), "close": [1., 3.], "source": ["EastMoney fqt=0"] * 2})
+    merged, _ = research._merge_history(root, "unadjusted/513100.SS", new, previous)
+    assert merged.close.tolist() == [2., 3.]
+    corrected = old.assign(close=2.5)
+    merged, _ = research._merge_history(root, "unadjusted/513100.SS", corrected, previous)
+    assert merged.close.tolist() == [2.5]
+
+
+def test_partial_refresh_keeps_the_entire_previous_dataset_group(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    def complete(client, symbol, cutoff, directory):
+        return [("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}), {}, ""),
+                ("shares/" + symbol, pd.DataFrame({"date": [cutoff], "total_shares": [10.]}), {}, "")]
+    monkeypatch.setattr(research, "_fund", complete)
+    research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    before = research._manifest(tmp_path / "etf_research")["datasets"]
+    def partial(client, symbol, cutoff, directory):
+        return [("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [2.]}),
+                 {"missing_datasets": ["shares/" + symbol]}, "")]
+    monkeypatch.setattr(research, "_fund", partial)
+    result = research.update(tmp_path, ["513100.SS"], end="2026-11-20", force=True)
+    assert result["failed_units"]
+    assert research._manifest(tmp_path / "etf_research")["datasets"] == before
 
 
 def test_same_scope_skips_but_refresh_requeries_and_preserves_history(
@@ -129,9 +275,12 @@ def test_failed_refresh_keeps_last_valid_dataset_and_remains_pending(
 
 def test_partial_source_preserves_available_data_and_reports_missing_components(tmp_path, monkeypatch):
     calls = fake_sources(monkeypatch)
-    monkeypatch.setattr(research, "_fund", lambda client, symbol, cutoff, directory: [
-        ("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}),
-         {"missing_datasets": ["reports/" + symbol]}, "publication time unknown")])
+    def partial(client, symbol, cutoff, directory):
+        calls.append("nav/" + symbol)
+        return [("nav/" + symbol, pd.DataFrame({"date": [cutoff], "unit_nav": [1.]}),
+                 {"missing_datasets": ["reports/" + symbol]}, "publication time unknown")]
+
+    monkeypatch.setattr(research, "_fund", partial)
     result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
     assert result["failed_units"][0]["unit"] == "513100.SS"
     manifest = research._manifest(tmp_path / "etf_research")
@@ -139,12 +288,12 @@ def test_partial_source_preserves_available_data_and_reports_missing_components(
     assert "nav/513100.SS" in manifest["datasets"]
     assert "reports/513100.SS" not in manifest["datasets"]
     assert research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
-    before = (tmp_path / "etf_research/manifest.json").read_bytes()
+    before = research._manifest(tmp_path / "etf_research")["datasets"]
     count = len(calls)
     repeated = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
     assert repeated["failed_units"] == result["failed_units"]
-    assert (tmp_path / "etf_research/manifest.json").read_bytes() == before
-    assert len(calls) == count
+    assert research._manifest(tmp_path / "etf_research")["datasets"] == before
+    assert len(calls) == count + 1
 
 
 def test_empty_report_source_is_distinct_from_missing_page(tmp_path):
@@ -845,7 +994,8 @@ def test_source_client_accepts_only_successful_http_status(tmp_path, monkeypatch
         assert not (tmp_path / "raw").exists()
 
 
-def test_repeated_rejected_h10_response_has_one_preserved_copy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("invalid_archive", ["Release Date: November 17, 2026", "Release Date: November 16, 2026"])
+def test_repeated_rejected_h10_response_has_one_preserved_copy(tmp_path, monkeypatch, invalid_archive):
     fx = research._fx
     fake_sources(monkeypatch)
     monkeypatch.setattr(research, "_fx", fx)
@@ -858,7 +1008,7 @@ def test_repeated_rejected_h10_response_has_one_preserved_copy(tmp_path, monkeyp
         else:
             if url.endswith("20261116/"):
                 older_calls.append(True)
-                content = "Release Date: November 17, 2026"
+                content = invalid_archive
             else:
                 content = "Release Date: November 23, 2026<table><tr><th>COUNTRY</th><th>CURRENCY</th><th>Nov. 20</th></tr><tr><td>CHINA, P.R.</td><td>YUAN</td><td>7.0</td></tr></table>"
         return SimpleNamespace(content=content.encode())
@@ -867,6 +1017,10 @@ def test_repeated_rejected_h10_response_has_one_preserved_copy(tmp_path, monkeyp
     for _ in range(3):
         assert not research.update(tmp_path, ["513100.SS"], start="2026-11-01", end="2026-11-23", force=True)["failed_units"]
     assert len(older_calls) == 3
+    rejected = research._manifest(tmp_path / "etf_research")["datasets"]["fx/usd_cny"]["identity"]["quarantined"]
+    assert rejected[0]["date"] == "20261116"
+    assert rejected[0]["detail"]
+    assert research._manifest(tmp_path / "etf_research")["datasets"]["fx/usd_cny"]["identity"]["successful_releases"] == 1
     assert len(list((tmp_path / "etf_research/raw").rglob("20261116.html"))) == 1
     assert research.export(tmp_path, tmp_path / "export") == 2
 
@@ -1173,4 +1327,3 @@ def test_browser_transport_uses_consistent_impersonation_headers(monkeypatch):
         {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com"}) is response
     assert "User-Agent" not in request.call_args.kwargs["headers"]
     assert request.call_args.kwargs["impersonate"] == "chrome"
-

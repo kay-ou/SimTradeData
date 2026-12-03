@@ -84,6 +84,8 @@ class SmartRouter:
 
     def _get_fetcher(self, source_name: str):
         """Return a cached fetcher instance, creating it on first access."""
+        if source_name == "sec":
+            return self._us_financials()
         if source_name not in self._fetchers:
             cls_path = FETCHER_REGISTRY.get(source_name)
             if cls_path is None:
@@ -140,7 +142,10 @@ class SmartRouter:
         skipped_unhealthy = []
 
         for source_name in sources:
-            fetcher = self._get_fetcher(source_name)
+            sec_route = data_type == "fundamentals" and market == "us" and source_name in {"sec", "yfinance"}
+            fetcher = self._us_financials() if sec_route else self._get_fetcher(source_name)
+            if sec_route:
+                source_name = "sec"
 
             if not self._is_source_healthy(fetcher):
                 logger.debug("Skipping %s: circuit breaker open", source_name)
@@ -399,8 +404,6 @@ class SmartRouter:
 
         if symbol is not None:
             def fetch_from(fetcher, source_name):
-                if source_name == "yfinance":
-                    return self._us_financials().fetch_fundamentals(symbol)
                 return fetcher.fetch_fundamentals(symbol)
 
             return self._try_fetch("fundamentals", fetch_from, symbol=symbol)

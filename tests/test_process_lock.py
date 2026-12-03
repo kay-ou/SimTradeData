@@ -70,3 +70,18 @@ def test_windows_lock_backend_without_fcntl(monkeypatch, tmp_path):
     with module.ProcessLock(str(path)):
         assert held
     assert not held
+
+
+def test_windows_blocking_lock_retries_beyond_ten_contentions(monkeypatch, tmp_path):
+    attempts, sleeps = [], []
+    def locking(fd, mode, size):
+        if mode == 1:
+            attempts.append(fd)
+            if len(attempts) <= 12:
+                raise OSError(errno.EACCES, "held")
+    monkeypatch.setattr(process_lock, "_IS_WINDOWS", True)
+    monkeypatch.setattr(process_lock, "msvcrt", SimpleNamespace(locking=locking, LK_NBLCK=1, LK_UNLCK=2), raising=False)
+    monkeypatch.setattr(process_lock.time, "sleep", sleeps.append)
+    with process_lock.ProcessLock(str(tmp_path / "wait.lock"), blocking=True):
+        assert len(attempts) == 13
+    assert sleeps == [0.1] * 12

@@ -67,6 +67,32 @@ def test_roa_derivation_preserves_source_values_and_symbol_scope():
             ]
 
 
+def test_unverified_roa_expires_over_all_stored_quarters():
+    with DuckDBWriter(":memory:") as writer:
+        dates = pd.to_datetime(["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31"])
+        writer.write_fundamentals("600000.SS", pd.DataFrame({
+            "roa": [None, None, None, None, 6.],
+            "roa_ttm": [None, 7., 8., 9., None],
+        }, index=dates))
+        writer.conn.execute("UPDATE fundamentals SET roa_unverified=TRUE WHERE date='2025-03-31'")
+        writer.compute_derived_fundamentals()
+        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(None,), (7.,), (8.,), (9.,), (6.,)]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_roe_averages_repair_old_window_and_preserve_supplied_ttm(legacy):
+    with DuckDBWriter(":memory:") as writer:
+        dates = pd.to_datetime(["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31"])
+        writer.write_fundamentals("600000.SS", pd.DataFrame({"roe": [4., None, 8., 12., 16.]}, index=dates))
+        writer.conn.execute("UPDATE fundamentals SET roe_ttm=10,roe_ttm_derived=? WHERE date='2026-03-31'", [None if legacy else True])
+        writer.write_fundamentals("600001.SS", pd.DataFrame({"roe": [16.], "roe_ttm": [7.]}, index=dates[-1:]))
+        writer.compute_derived_fundamentals()
+        assert writer.conn.execute("SELECT roe_ttm,roe_ttm_derived FROM fundamentals WHERE symbol='600000.SS' AND date='2026-03-31'").fetchone() == (12., True)
+        assert writer.conn.execute("SELECT roe_ttm,roe_ttm_derived FROM fundamentals WHERE symbol='600001.SS'").fetchone() == (7., False)
+        if legacy:
+            assert writer.conn.execute("SELECT roe_ttm FROM _legacy_roe_ttm_audit").fetchone() == (10.,)
+
+
 def test_baostock_roa_and_ttm_survive_full_parquet_export(monkeypatch, tmp_path):
     dates = ["2026-03-31", "2026-06-30", "2026-09-30", "2026-12-31"]
 
@@ -201,6 +227,25 @@ def test_explicit_unknown_roa_repair_keeps_unknown_windows_and_audit(tmp_path, m
         assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(5.0,)] * 5
     with DuckDBWriter(str(tmp_path / "backup.duckdb")) as original:
         assert original.conn.execute("SELECT roa FROM fundamentals ORDER BY date LIMIT 1").fetchone()[0] == 10.0/101
+
+
+def test_roa_backup_cannot_replace_a_concurrent_backup(tmp_path, monkeypatch):
+    from scripts import repair_cn_roa
+    database, backup = tmp_path / "cn.duckdb", tmp_path / "backup.duckdb"
+    with DuckDBWriter(str(database)):
+        pass
+    original_link = repair_cn_roa.os.link
+
+    def concurrent_backup(source, destination):
+        backup.write_bytes(b"another database backup")
+        return original_link(source, destination)
+
+    monkeypatch.setattr(repair_cn_roa.os, "link", concurrent_backup)
+    monkeypatch.setattr(DuckDBWriter, "_restore_legacy_roa", lambda *a, **k: pytest.fail("repair started before backup publication"))
+    with pytest.raises(FileExistsError):
+        repair_cn_roa.repair(str(database), str(backup), allow_unknown=True)
+    assert backup.read_bytes() == b"another database backup"
+    assert not list(tmp_path.glob(".roa-backup-*"))
 
 
 def test_source_roa_matching_old_formula_is_preserved_and_derived_values_refresh():

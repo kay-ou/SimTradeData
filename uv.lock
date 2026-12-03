@@ -1744,6 +1744,7 @@ dependencies = [
     { name = "cachetools" },
     { name = "curl-cffi" },
     { name = "duckdb" },
+    { name = "exchange-calendars" },
     { name = "mootdx" },
     { name = "numpy" },
     { name = "pandas" },
@@ -1756,7 +1757,6 @@ dependencies = [
 dev = [
     { name = "autoflake" },
     { name = "black" },
-    { name = "exchange-calendars" },
     { name = "isort" },
     { name = "pre-commit", version = "4.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "pre-commit", version = "4.7.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
@@ -1773,6 +1773,7 @@ requires-dist = [
     { name = "cachetools", specifier = ">=6.2.1,<7.0.0" },
     { name = "curl-cffi", specifier = ">=0.7.0" },
     { name = "duckdb", specifier = ">=1.2.0,<2.0.0" },
+    { name = "exchange-calendars", specifier = ">=4.13.3,<5" },
     { name = "mootdx", specifier = ">=0.11.7,<0.12.0" },
     { name = "numpy", specifier = "<2" },
     { name = "pandas", specifier = ">=2.3.1,<3.0.0" },
@@ -1785,7 +1786,6 @@ requires-dist = [
 dev = [
     { name = "autoflake", specifier = ">=2.3.1,<3.0.0" },
     { name = "black", specifier = ">=25.1.0,<26.0.0" },
-    { name = "exchange-calendars", specifier = ">=4.5,<5" },
     { name = "isort", specifier = ">=6.0.1,<7.0.0" },
     { name = "pre-commit", specifier = ">=4.2.0,<5.0.0" },
     { name = "pytest", specifier = ">=8.4.1,<9.0.0" },

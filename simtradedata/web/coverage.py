@@ -35,11 +35,14 @@ def trading_dates(conn, start, end):
     ).fetchall()]
 
 
-def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include_pcf=True):
+def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include_pcf=True, *, db_path=None, financial_dir=None):
     symbols = symbols or []
     result = {"start_date": start, "end_date": end, "symbols": symbols, "busy": False,
               "datasets": [], "calendar_available": False}
-    db_path = data_dir / "cn.duckdb"
+    db_path = Path(db_path) if db_path is not None else data_dir / "cn.duckdb"
+    if financial_dir is None:
+        financial_dir = db_path.resolve().parent / "mootdx_financial"
+    result["database"] = str(db_path)
     tables = set()
     expected = []
     conn = None
@@ -79,7 +82,26 @@ def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include
                 if key == "fundamentals":
                     item["mapped_columns"] = len(set(FULL_FUNDAMENTAL_FIELDS) & columns)
                     item["supported_columns"] = len(set(FULL_FUNDAMENTAL_FIELDS))
+                    mapped = sorted(set(FULL_FUNDAMENTAL_FIELDS) & columns)
+                    counts = conn.execute("SELECT " + ",".join(
+                        f"COUNT(*) FILTER (WHERE {field} IS NULL OR NOT isfinite({field}))" for field in mapped
+                    ) + f" FROM {table} WHERE {where}", params).fetchone() if mapped else []
+                    item["mapped_null_fields"] = [{"field": field, "missing": count} for field, count in zip(mapped, counts)]
+                    item["missing_mapped_columns"] = sorted(set(FULL_FUNDAMENTAL_FIELDS) - columns)
+                    if "publ_date" in columns:
+                        publication = "coalesce(TRY_CAST(publ_date AS DATE), try_strptime(publ_date,'%Y%m%d')::DATE)"
+                        unknown, before_end = conn.execute(
+                            f"SELECT COUNT(*) FILTER (WHERE {publication} IS NULL), COUNT(*) FILTER (WHERE {publication}<date) FROM fundamentals WHERE {where}", params,
+                        ).fetchone()
+                        item.update(publication_unknown=unknown, publication_before_period_end=before_end)
+                    else:
+                        item.update(publication_unknown=item["records"], publication_before_period_end=0)
             candidates = quarter_dates(start, end) if key == "fundamentals" else expected
+            if key == "fundamentals":
+                item["quarter_imports"] = financial_imports(conn, tables, data_dir, candidates, financial_dir)
+                # The quarterly vendor snapshot can contain later revisions even
+                # when it includes a valid original publication date.
+                item["point_in_time_verified"] = False
             item["expected_dates"] = len(candidates)
             item["missing_dates"] = sorted(set(candidates) - set(item["dates"]))
             if key == 'daily':
@@ -87,6 +109,15 @@ def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include
                                                      where if 'stocks' in tables else '',
                                                      params if 'stocks' in tables else [], expected)
             result["datasets"].append(item)
+        result["historical_metadata"] = {"complete_universe_verified": False, "versions": []}
+        if conn and "metadata_versions" in tables:
+            result["historical_metadata"]["versions"] = [
+                {"kind": kind, "records": count, "keys": keys,
+                 "first_observed_at": first.isoformat(), "last_observed_at": last.isoformat()}
+                for kind, count, keys, first, last in conn.execute("""
+                    SELECT kind,COUNT(*),COUNT(DISTINCT record_key),MIN(observed_at),MAX(observed_at)
+                    FROM metadata_versions GROUP BY kind ORDER BY kind
+                """).fetchall()]
     finally:
         if conn:
             conn.close()
@@ -123,6 +154,34 @@ def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include
     item["expected_dates"] = len(targets) * len(expected)
     result["datasets"].append(item)
     result["calendar_dates"] = expected
+    return result
+
+
+def financial_imports(conn, tables, data_dir, days, financial_dir=None):
+    from simtradedata.web.cache_state import file_signature, financial_signature, financial_source_due
+
+    mapping = financial_signature()
+    checks = {(year, quarter): checked for year, quarter, checked in conn.execute(
+        "SELECT year,quarter,checked_at FROM fundamentals_source_checks").fetchall()} if conn and "fundamentals_source_checks" in tables else {}
+    receipts = {}
+    if conn and "fundamentals_progress" in tables:
+        columns = {row[0] for row in conn.execute("DESCRIBE fundamentals_progress").fetchall()}
+        if {"year", "quarter", "stock_count", "file_hash"} <= columns:
+            receipts = {(year, quarter): (count, signature or "") for year, quarter, count, signature in
+                        conn.execute("SELECT year,quarter,stock_count,file_hash FROM fundamentals_progress").fetchall()}
+    counts = {str(day): count for day, count in conn.execute("SELECT date,COUNT(*) FROM fundamentals GROUP BY date").fetchall()} if conn and "fundamentals" in tables else {}
+    result = []
+    for day in days:
+        directory = Path(financial_dir) if financial_dir is not None else data_dir / "mootdx_financial"
+        cache = directory / f"gpcw{day.replace('-', '')}.zip"
+        count, recorded = receipts.get((int(day[:4]), int(day[5:7]) // 3), (0, ""))
+        signature = "local:" + file_signature(cache) + mapping if cache.is_file() else None
+        matching = recorded == signature if signature else recorded.startswith("local:") and recorded.endswith(mapping)
+        complete = count > 0 and counts.get(day, 0) >= count
+        due = financial_source_due(day, checks.get((int(day[:4]), int(day[5:7]) // 3)))
+        result.append({"date": day, "records": counts.get(day, 0), "expected_records": count,
+                       "cached": cache.is_file(), "mapping_current": matching, "revision_check_due": due,
+                       "status": "check_source" if matching and complete and due else "current" if matching and complete else "reparse" if cache.is_file() else "download"})
     return result
 
 
@@ -169,3 +228,35 @@ def read_pcf_archive(path, symbol, day):
     if frame[["report_unit", "nav_percu", "nav_pre"]].isna().any().any() or (frame[["report_unit", "nav_percu", "nav_pre"]] <= 0).any().any():
         raise ValueError("PCF 归档缺少有效申赎单位或净值")
     return frame
+
+
+def main(argv=None):
+    """Print coverage and pending quarter repairs without opening a writer."""
+    import argparse
+    import json
+    import re
+
+    parser = argparse.ArgumentParser(description="Read-only local data coverage and historical evidence")
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--db-path", default=None)
+    parser.add_argument("--download-dir", default=None, help="Financial ZIP cache directory")
+    parser.add_argument("--start-date", required=True)
+    parser.add_argument("--end-date", required=True)
+    parser.add_argument("--symbols", nargs="*", default=[])
+    args = parser.parse_args(argv)
+    try:
+        first, last = date.fromisoformat(args.start_date), date.fromisoformat(args.end_date)
+        if first.isoformat() != args.start_date or last.isoformat() != args.end_date or first > last or last > date.today():
+            raise ValueError("Invalid date range")
+        if any(not re.fullmatch(r"\d{6}\.(SS|SZ|BJ)", symbol) for symbol in args.symbols):
+            raise ValueError("Invalid security code")
+    except ValueError as error:
+        parser.error(str(error))
+    result = inspect_coverage(Path(args.data_dir), args.start_date, args.end_date, args.symbols,
+                              db_path=args.db_path, financial_dir=args.download_dir)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

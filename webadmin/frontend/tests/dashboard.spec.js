@@ -29,9 +29,10 @@ test('one smart button fills gaps from cache and verifies the result', async ({ 
   await expect(page).toHaveTitle('SimTradeData · 数据管理');
   await expect(page.getByRole('heading', { name: '准备回测数据' })).toBeVisible();
   await expect(page.getByLabel('更新方式')).not.toBeVisible();
-  await expect(page.getByLabel('自动检查结果')).toContainText('待补齐');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('待补齐');
   await expect(page.locator('.automatic-range')).toContainText('2026-11-18 至 2026-11-20');
   await expect(page.getByLabel('开始日期')).toHaveCount(0);
+  await expect(page.getByText('行情与财务将一起更新：1 个季度待处理，其中 1 个需自动检查上游修订。', { exact: true })).toBeVisible();
   await page.screenshot({ path: '/tmp/simtrade-ui-simple-desktop.png', fullPage: true });
   await page.getByRole('button', { name: '更新回测数据', exact: true }).click();
   await expect(page.locator('.task-status')).toHaveText('已完成', { timeout: 30000 });
@@ -39,6 +40,8 @@ test('one smart button fills gaps from cache and verifies the result', async ({ 
   await expect(priceComparison).toContainText('1 → 3');
   await expect(priceComparison).toContainText('0 → 9');
   await expect(page.getByRole('group', { name: 'ETF补充资料更新结果' })).toContainText('失败 0 个单元');
+  await expect(page.getByRole('group', { name: '财务自动更新结果' })).toContainText('写入 / 刷新 1 条');
+  await expect(page.getByRole('group', { name: '财务自动更新结果' })).toContainText('失败 0 个季度');
   await expect(page.getByRole('button', { name: '已是最新' })).toBeDisabled();
   await expect(page.locator('vite-error-overlay')).toHaveCount(0);
   await page.screenshot({ path: '/tmp/simtradedata-ci-fixed-desktop.png', fullPage: true });
@@ -69,7 +72,7 @@ test('mobile has simple choices and explains unsupported ETF codes', async ({ pa
   await expect(page.getByRole('alert')).toContainText('历史 PCF 目前仅支持');
   await page.getByLabel('ETF代码').fill('159919.SZ');
   await expect(page.getByRole('alert')).toHaveCount(0);
-  await expect(page.getByLabel('自动检查结果')).toContainText('已是最新');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('已是最新');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: '/tmp/simtrade-ui-simple-mobile.png', fullPage: true });
 });
@@ -106,7 +109,7 @@ test('manual date range is available only in advanced options', async ({ page })
   await expect(page.getByRole('button', { name: '已是最新' })).toBeDisabled();
   await page.getByLabel('手动指定回测范围').uncheck();
   await expect(page.getByLabel('开始日期')).toHaveCount(0);
-  await expect(page.getByLabel('自动检查结果')).toContainText('已是最新');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('已是最新');
 });
 
 test('source health button checks samples and shows only latest status', async ({ page }) => {
@@ -165,7 +168,7 @@ test('financial summary explains missing quarters and planned downloads', async 
   });
   await page.goto('/');
   await page.getByRole('button', {name: '季度财务', exact: true}).click();
-  const summary = page.getByLabel('自动检查结果');
+  const summary = page.getByLabel('自动检查结果', { exact: true });
   await expect(summary).toContainText('3 个季度待补齐');
   await expect(summary).toContainText('优先复用 2 个缓存包 · 需要下载 1 个季度包');
   await expect(page.locator('.automatic-range')).toContainText('2026-03-31 至 2026-09-30');
@@ -194,7 +197,7 @@ test('current quarter reaching 100 percent does not mean the task is complete', 
 test('field warnings remain visible without offering repeated daily download', async ({ page }) => {
   await page.route('**/api/recommendation?*', route => route.fulfill({json: {request: {dataset: 'daily', mode: 'auto', start_date: '2015-01-05', end_date: '2026-11-20', symbols: []}, work_pending: false, existing_records: 100, cached_files: 1, initialized: true, update_summary: {quality_issues: 2}}}));
   await page.goto('/');
-  await expect(page.getByLabel('自动检查结果')).toContainText('日期已同步；2 条记录需核验');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('日期已同步；2 条记录需核验');
   await expect(page.getByRole('button', {name: '已是最新'})).toBeDisabled();
   await expect(page.getByText('智能更新不会因此重复下载整包', {exact: false})).toBeVisible();
 });
@@ -471,7 +474,7 @@ test('running updates focus progress and partial failure offers a real resume ac
   await page.screenshot({path:'/tmp/simtrade-friendly-running-mobile.png',fullPage:true});
   await page.setViewportSize({width:1440,height:1000});
   job={...job,status:'failed',stage:'verify',result:{written:10,failed_units:[{unit:'159920.SZ',detail:'历史源未返回数据'}]}};
-  await expect(page.getByLabel('自动检查结果')).toContainText('部分数据未获取');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('部分数据未获取');
   await page.getByRole('button',{name:'查看未完成名单',exact:true}).click();
   await expect(page.locator('#tasks .failures')).toHaveAttribute('open','');
   await expect(page.locator('#tasks .failures')).toContainText('159920.SZ');
@@ -513,7 +516,7 @@ test('rechecking a read error does not start a download', async ({page}) => {
   });
   await page.route('**/api/plans',route => {plans+=1;return route.fulfill({json:{work_pending:false}});});
   await page.goto('/');
-  await expect(page.getByLabel('自动检查结果')).toContainText('暂时无法检查数据');
+  await expect(page.getByLabel('自动检查结果', { exact: true })).toContainText('暂时无法检查数据');
   await page.getByRole('button',{name:'重新检查',exact:true}).click();
   await expect(page.getByRole('button',{name:'已是最新',exact:true})).toBeDisabled();
   expect(checks).toBeGreaterThanOrEqual(2);

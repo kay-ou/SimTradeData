@@ -5,15 +5,20 @@ import struct
 import sys
 import time
 import zipfile
+import hashlib
+import tempfile
+from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.web.plans import build_plan
-from simtradedata.web.cache_state import financial_signature
+from simtradedata.web.cache_state import financial_signature, archive_financial_source, financial_source_due
 from simtradedata.web.completeness import INVALID_DAILY, calendar_covers
 import logging
+import re
 
 EVENT_PREFIX = "@@SIMTRADE_EVENT@@"
 
@@ -71,18 +76,35 @@ def fetch_financial_with_progress(fetcher, filename, total_hint=None, timings=No
             total_hint = next((row.get("filesize") for row in fetcher.list_available_reports() if row["filename"] == filename), None)
         except Exception:
             pass
-    started = time.perf_counter()
-    Affair.fetch.__globals__["financial"].Financial().fetch_only(
-        downdir=str(fetcher._download_dir), filename=filename,
-        report_hook=download_progress(f"下载财务包 {filename}", total_hint),
-    )
-    if timings is not None:
-        timings["download"] += time.perf_counter() - started
-    started = time.perf_counter()
-    frame = fetcher._convert_to_ptrade_format(fetcher.parse_local(filename))
-    if timings is not None:
-        timings["parse"] += time.perf_counter() - started
-    return frame
+    with tempfile.TemporaryDirectory(prefix=".source-check-", dir=fetcher._download_dir) as staging:
+        started = time.perf_counter()
+        Affair.fetch.__globals__["financial"].Financial().fetch_only(
+            downdir=staging, filename=filename,
+            report_hook=download_progress(f"自动检查财务源 {filename}", total_hint),
+        )
+        if timings is not None:
+            timings["download"] += time.perf_counter() - started
+        started = time.perf_counter()
+        staged_fetcher = type(fetcher)(download_dir=staging)
+        frame = staged_fetcher._convert_to_ptrade_format(staged_fetcher.parse_local(filename))
+        validate_financial_frame(frame, pd.Timestamp(filename[4:12]).strftime("%Y-%m-%d"))
+        if timings is not None:
+            timings["parse"] += time.perf_counter() - started
+        candidate, cached = Path(staging) / filename, fetcher._download_dir / filename
+        # Catalog hashes vary between TDX servers. Compare verified content,
+        # preserving the local fingerprint when an upstream check is unchanged.
+        if not cached.exists() or hashlib.sha256(candidate.read_bytes()).digest() != hashlib.sha256(cached.read_bytes()).digest():
+            candidate.replace(cached)
+        return frame
+
+
+def validate_financial_frame(frame, day):
+    if frame.empty or not {"code", "end_date"} <= set(frame) or set(pd.to_datetime(frame["end_date"]).dt.strftime("%Y-%m-%d")) != {day}:
+        raise ValueError("季度源为空或报告期不匹配")
+    if not frame["code"].map(lambda code: bool(re.fullmatch(r"\d{6}", str(code)))).all():
+        raise ValueError("季度源包含无效证券代码")
+    if "total_assets" not in frame or frame["total_assets"].isna().all():
+        raise ValueError("季度源缺少可用资产总额")
 
 
 def update_daily(data_dir, plan):
@@ -396,6 +418,7 @@ def update_daily(data_dir, plan):
                                     "listed_date=coalesce(stock_metadata.listed_date,excluded.listed_date)",
                                     [symbol,error.info['name'],error.info['listed_date']],
                                 )
+                                importer.writer._record_stock_metadata_changes([symbol])
                             emit(stage="write", message=f"{symbol} · {error.info['detail']}，无需下载上市前行情",
                                  completed=processed, total=total)
                             yield symbol, pd.DataFrame()
@@ -488,13 +511,14 @@ def update_daily(data_dir, plan):
         importer.writer.close()
 
 
-def update_fundamentals(data_dir, plan):
+def update_fundamentals(data_dir, plan, *, writer=None, download_dir=None, db_path=None):
     from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
     from simtradedata.utils.code_utils import convert_to_ptrade_code
     from simtradedata.writers.duckdb_writer import DuckDBWriter
 
     request = plan["request"]
-    fetcher = MootdxAffairFetcher(download_dir=str(data_dir / "mootdx_financial"))
+    cache_dir = Path(download_dir) if download_dir is not None else data_dir / "mootdx_financial"
+    fetcher = MootdxAffairFetcher(download_dir=str(cache_dir))
     mapping = financial_signature()
     sizes = {}
     if request["mode"] not in {"reparse", "auto"}:
@@ -502,53 +526,74 @@ def update_fundamentals(data_dir, plan):
             sizes = {row["filename"]: int(row.get("filesize") or 0) for row in fetcher.list_available_reports()}
         except Exception:
             pass  # Download can proceed when catalog size metadata is unavailable.
-    writer = DuckDBWriter(str(data_dir / "cn.duckdb"))
+    owns_writer = writer is None
+    if owns_writer:
+        writer = DuckDBWriter(str(db_path if db_path is not None else data_dir / "cn.duckdb"))
     receipts = {(year, quarter): value for year, quarter, value in writer.conn.execute("SELECT year, quarter, file_hash FROM fundamentals_progress").fetchall()}
     completed = writer.get_completed_fundamental_quarters()
     expected_counts = {(year, quarter): count for year, quarter, count in writer.conn.execute("SELECT year, quarter, stock_count FROM fundamentals_progress").fetchall()}
     actual_counts = {str(day): count for day, count in writer.conn.execute("SELECT date, COUNT(*) FROM fundamentals GROUP BY date").fetchall()}
-    failures, written, skipped = [], 0, 0
+    source_checks = {(year, quarter): (checked, digest) for year, quarter, checked, digest in writer.conn.execute(
+        "SELECT year,quarter,checked_at,source_sha256 FROM fundamentals_source_checks").fetchall()}
+    failures, written, skipped, checked = [], 0, 0, 0
     timings = {"download": 0.0, "parse": 0.0, "write": 0.0}
-    try:
+    with ExitStack() as stack:
+        if owns_writer:
+            stack.callback(writer.close)
+        stack.enter_context(ProcessLock(str(cache_dir.resolve() / '.update.lock'), exit_on_contention=False, blocking=True))
         for index, day in enumerate(plan["units"], 1):
             stamp = pd.Timestamp(day)
             year, quarter = stamp.year, stamp.month // 3
             filename = f"gpcw{day.replace('-', '')}.zip"
-            cached = data_dir / "mootdx_financial" / filename
+            cached = cache_dir / filename
             signature = "local:" + cache_signature(cached) + mapping if cached.exists() else None
             recorded = receipts.get((year, quarter)) or ""
             matching = recorded == signature if signature else recorded.startswith("local:") and recorded.endswith(mapping)
-            if request["mode"] == "auto" and matching and (year, quarter) in completed and actual_counts.get(day, 0) >= expected_counts.get((year, quarter), 1):
+            last_check, source_digest = source_checks.get((year, quarter), (None, None))
+            due = financial_source_due(day, last_check)
+            if cached.exists() and not matching and source_digest:
+                due = due or hashlib.sha256(cached.read_bytes()).hexdigest() != source_digest
+            complete = (year, quarter) in completed and actual_counts.get(day, 0) >= expected_counts.get((year, quarter), 1)
+            if request["mode"] in {"auto", "incremental"} and matching and complete and not due:
                 skipped += 1
                 emit(stage="write", message=f"{day} 已导入且缓存未变化，跳过", completed=index, total=plan["unit_count"], current_unit=None, overall_completed=index, overall_total=plan["unit_count"])
                 continue
-            if request["mode"] == "incremental" and (year, quarter) in completed and index <= len(plan["units"]) - 4:
-                skipped += 1
-                emit(stage="write", message=f"跳过已完成季度 {day}", completed=index, total=plan["unit_count"], current_unit=None, overall_completed=index, overall_total=plan["unit_count"])
-                continue
             try:
                 emit(stage="download", message=f"读取财务季度 {day}", completed=0, total=None, current_unit=day, overall_completed=index - 1, overall_total=plan["unit_count"])
+                if cached.exists():
+                    archive_financial_source(cached, day)
+                checked_source = False
                 if request["mode"] == "reparse":
                     started = time.perf_counter()
                     frame = fetcher._convert_to_ptrade_format(fetcher.parse_local(filename))
                     timings["parse"] += time.perf_counter() - started
-                elif request["mode"] == "auto" and cached.exists():
+                elif request["mode"] in {"auto", "incremental"} and due:
+                    frame = fetch_financial_with_progress(fetcher, filename, sizes.get(filename), timings)
+                    checked_source = True
+                elif cached.exists() and request["mode"] in {"auto", "incremental"}:
                     started = time.perf_counter()
                     try:
                         frame = fetcher._convert_to_ptrade_format(fetcher.parse_local(filename))
-                        if frame.empty or "end_date" not in frame or set(pd.to_datetime(frame["end_date"]).dt.strftime("%Y-%m-%d")) != {day}:
-                            raise ValueError("缓存报告期不匹配")
+                        validate_financial_frame(frame, day)
                     except Exception:
                         timings["parse"] += time.perf_counter() - started
                         frame = fetch_financial_with_progress(fetcher, filename, sizes.get(filename), timings)
+                        checked_source = True
                     else:
                         timings["parse"] += time.perf_counter() - started
                 else:
                     frame = fetch_financial_with_progress(fetcher, filename, sizes.get(filename), timings)
-                if frame.empty or "code" not in frame or set(pd.to_datetime(frame["end_date"]).dt.strftime("%Y-%m-%d")) != {day}:
-                    raise ValueError("季度源为空或报告期不匹配")
-                if "total_assets" not in frame or frame["total_assets"].isna().all():
-                    raise ValueError("季度源缺少可用资产总额")
+                    checked_source = True
+                validate_financial_frame(frame, day)
+                archive_financial_source(cached, day)
+                if checked_source:
+                    writer.conn.execute("INSERT INTO fundamentals_source_checks VALUES (?,?,?,?) ON CONFLICT(year,quarter) DO UPDATE SET checked_at=excluded.checked_at,source_sha256=excluded.source_sha256",
+                                        [year, quarter, datetime.now(timezone.utc), hashlib.sha256(cached.read_bytes()).hexdigest()])
+                    checked += 1
+                if matching and complete and recorded == "local:" + cache_signature(cached) + mapping and request["mode"] in {"auto", "incremental"}:
+                    skipped += 1
+                    emit(stage="write", message=f"{day} 上游内容未变，保留已有数据", completed=index, total=plan["unit_count"], current_unit=None, overall_completed=index, overall_total=plan["unit_count"])
+                    continue
                 started = time.perf_counter()
                 writer.begin()
                 count = 0
@@ -576,14 +621,13 @@ def update_fundamentals(data_dir, plan):
                 print(f"{day} 失败：{error}", flush=True)
             emit(stage="write", message=f"财务季度 {day} 已处理", completed=index, total=plan["unit_count"], written=written, current_unit=None, overall_completed=index, overall_total=plan["unit_count"])
         print(f"财务阶段耗时：下载 {timings['download']:.2f} 秒，解析 {timings['parse']:.2f} 秒，入库 {timings['write']:.2f} 秒", flush=True)
-        return {"written": written, "skipped": skipped, "failed_units": failures, "timings": timings}
-    finally:
-        writer.close()
+        return {"written": written, "skipped": skipped, "checked": checked, "failed_units": failures, "timings": timings}
 
 
 def update_pcf(data_dir, plan):
     from simtradedata.fetchers.etf_pcf_fetcher import EtfPcfFetcher
     from simtradedata.web.coverage import read_pcf_archive
+    from pyarrow import ArrowException
 
     failures, written, skipped = [], 0, 0
     if plan.get("needs_calendar"):
@@ -600,7 +644,7 @@ def update_pcf(data_dir, plan):
                     try:
                         read_pcf_archive(path, symbol, day)
                         reusable = True
-                    except ValueError:
+                    except (ValueError, OSError, ArrowException):
                         pass
                 if reusable:
                     skipped += 1
@@ -610,8 +654,12 @@ def update_pcf(data_dir, plan):
                         raise ValueError("清单为空")
                     path.parent.mkdir(parents=True, exist_ok=True)
                     temporary = path.with_suffix(".parquet.tmp")
-                    data.to_parquet(temporary, index=False)
-                    temporary.replace(path)
+                    try:
+                        data.to_parquet(temporary, index=False)
+                        read_pcf_archive(temporary, symbol, day)
+                        temporary.replace(path)
+                    finally:
+                        temporary.unlink(missing_ok=True)
                     written += len(data)
             except Exception as error:
                 failures.append({"unit": unit, "detail": str(error)})
@@ -693,13 +741,25 @@ def main(argv=None):
             emit(stage='export', message='回测数据包已生成', completed=7, total=7, result=result)
             return 0
         plan = build_plan(data_dir, request)
+        # The server also checks ETF catalogue gaps that the DB-only plan cannot see.
+        if request['dataset'] == 'daily' and '--daily-work-pending' in args[2:]:
+            plan['daily_work_pending'] = True
         action = {"daily": update_daily, "fundamentals": update_fundamentals, "pcf": update_pcf,
                   "calendar": update_calendar}[plan["request"]["dataset"]]
-        result = action(data_dir, plan)
+        result = {"written": 0, "skipped": 0, "failed_units": []} if request['dataset'] == 'daily' and plan.get('daily_work_pending') is False else action(data_dir, plan)
         if request['dataset'] == 'daily' and request['mode'] in {'auto', 'incremental', 'refresh'}:
             extra = update_etf_research(data_dir, plan)
             result['etf_research'] = extra
             result['failed_units'].extend(extra['failed_units'])
+        financial_plan = plan.get('financial_plan')
+        if financial_plan is not None:
+            from simtradedata.web.coverage import quarter_dates
+            emit(stage='fundamentals', message='自动检查并更新季度财务', completed=0,
+                 total=financial_plan['unit_count'], unit_label='季度')
+            financial = update_fundamentals(data_dir, financial_plan) if financial_plan['work_pending'] else {
+                'written': 0, 'checked': 0, 'skipped': len(quarter_dates(financial_plan['request']['start_date'], financial_plan['request']['end_date'])), 'failed_units': []}
+            result['financials'] = financial
+            result['failed_units'].extend(financial['failed_units'])
         emit(stage="verify", message="数据处理结束，正在核验结果；任务尚未完成", result=result)
         return 1 if result["failed_units"] else 0
 

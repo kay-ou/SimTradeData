@@ -9,7 +9,7 @@
 - FINVALUE 已映射 **230 个位置**，提供 **223 个公开财务字段**，包含派生的负债权益比百分数。
 - 明确标注为 `wan_yuan` 的金额转换为元；原本以元、每股、百分数及周转次数计量的字段保留原单位。
 - 季度字段通过现有 `fundamentals/` 宽表写入和导出，没有为 PTrade 各逻辑表新增独立目录。
-- 现有数据库自动补建可空列；已有历史记录需要显式刷新财务数据，才能填充新增字段。
+- 现有数据库自动补建可空列；网页智能更新和纯财务 CLI 会检查季度导入指纹，映射变化时优先用已有缓存补齐字段。新增列不等于已有记录已补齐。
 - 不公开未知或保留的源位置。源数据中的零保持为零：通达信并不总能区分真实零值与不可用值。
 - 源数据提供公告日期时予以保留；按报告期取得的快照不能证明它就是最初公告时的版本。
 
@@ -99,17 +99,50 @@
 
 ## 刷新已有历史数据
 
-数据库结构迁移只增加列，不会自动填充已完成下载的历史季度数据。
-按所需日期范围使用现有财务刷新选项：
+先只读检查目标数据库，查看 `quarter_imports` 中的 `current`（当前映射已导入且源检查未到期）、
+`check_source`（需要检查上游修订）、`reparse`（缓存可重新解析）、`download`（缺少可用缓存）状态。`mapped_null_fields`
+列出全部映射字段的缺失值；源自身缺失的字段不意味着可通过重解析补齐。
 
 ```bash
-uv run python scripts/download_mootdx.py --start-date 2015-01-01 --refresh-fundamentals --skip-ohlcv
+uv run python -m simtradedata.web.coverage --data-dir data --db-path data/cn.duckdb \
+  --start-date 2015-01-01 --end-date 2026-09-30
 ```
 
-此下载脚本还会执行正常流程中其他非 OHLCV 阶段，默认写入 `data/cn.duckdb`。
-该脚本目前没有 `--db-path` 参数；程序化调用 `MootdxDownloader` 时可传入 `db_path`。
-刷新生产数据前核对目标数据库和日期范围。
-新下载季度默认请求全部已映射公开字段。部分字段写入时保留未提供字段的已有值。
+检查不会创建或迁移数据库，也不会联网。使用自定义财务缓存时加
+`--download-dir /path/to/cache`；`publication_unknown` 统计缺少可解析公告日期的记录。
+
+只补齐财务：已有有效季度在源检查未到期时跳过，映射变化时优先重解析缓存。
+缓存缺失、源检查到期或缺少源检查时间时会下载季度包以检查上游修订，即使已有缓存。
+源内容未变时不重复入库；只有 `--reparse-fundamentals` 保证更新不联网。
+
+```bash
+uv run python scripts/download_mootdx.py --db-path /path/to/cn.duckdb \
+  --fundamentals-only --start-date 2015-01-01 --end-date 2026-09-30
+```
+
+只重新解析缓存，不联网：
+
+```bash
+uv run python scripts/download_mootdx.py --db-path /path/to/cn.duckdb \
+  --fundamentals-only --reparse-fundamentals \
+  --start-date 2015-01-01 --end-date 2026-09-30
+```
+
+需要重新下载所有选定季度时，将 `--reparse-fundamentals` 替换为
+`--refresh-fundamentals`。默认财务缓存位于目标数据库旁的 `mootdx_financial/`，
+也可用 `--download-dir` 指定。纯财务模式不查询行情、除权、日历或指数。
+缺失缓存、无效源数据或季度写入失败会返回非零退出码；季度失败时回滚该季度，
+不标记部分导入为完成。新下载默认请求全部公开映射字段，未提供字段保留已有值。
+
+### 源包版本和时间可见性
+
+每次读取或刷新财务缓存时，在 `mootdx_financial/history/<请求季度>/<SHA256>.zip`
+保留观察到的源包版本；相邻 JSON 保存校验值和首次观察时间。重复内容不重写首次观察时间。
+刷新前保留旧包，刷新后保留新包。历史源包留存在本地，不自动包含于回测导出包。
+
+`retrieved_at_utc` 保持未知；首次观察时间不等于原始公告时间。季度源可能已经包含
+后续修订，因此即使 `publ_date` 有值，覆盖报告仍将 `point_in_time_verified` 标为
+`false`。旧记录无法据此恢复为最初披露版本；严格历史可见性仍需原始披露及修订档案。
 
 ## 待完成事项
 

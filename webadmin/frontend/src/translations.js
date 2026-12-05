@@ -1677,6 +1677,53 @@ export default {
     " ({0} dates total)",
     " (insgesamt {0} Tage)"
   ],
+  "股票、ETF和季度财务一起更新，自动补缺并检查财报修订。": [
+    "Update stocks, ETFs and quarterly financials together, filling gaps and checking report revisions automatically.",
+    "Aktien, ETFs und Quartalsdaten gemeinsam aktualisieren, Lücken schließen und Berichtsrevisionen automatisch prüfen."
+  ],
+  "自动检查缺失季度和上游修订，未变的数据保留，缓存优先复用。": [
+    "Automatically check missing quarters and source revisions, preserve unchanged data and reuse cached files.",
+    "Fehlende Quartale und Quellenrevisionen automatisch prüfen, unveränderte Daten behalten und vorhandene Dateien nutzen."
+  ],
+  "行情与财务将一起更新：{0} 个季度待处理，其中 {1} 个需自动检查上游修订。": [
+    "Prices and financials update together: {0} quarters pending, including {1} automatic source revision checks.",
+    "Kurse und Finanzdaten werden gemeinsam aktualisiert: {0} Quartale offen, davon {1} automatische Revisionsprüfungen."
+  ],
+  "自动检查 {0} 个季度的上游修订，内容未变时不重复入库。": [
+    "Automatically check source revisions for {0} quarters; unchanged data is not written again.",
+    "Quellenrevisionen für {0} Quartale automatisch prüfen; unveränderte Daten werden nicht erneut geschrieben."
+  ],
+  "强制重新下载（忽略自动检查结果）": [
+    "Force download (ignore automatic check results)",
+    "Download erzwingen (automatische Prüfergebnisse ignorieren)"
+  ],
+  "普通更新会自动补缺和检查财报修订，无需切换模式或单独更新财务。": [
+    "Normal updates fill gaps and check report revisions automatically, without switching modes or updating financials separately.",
+    "Normale Aktualisierungen schließen Lücken und prüfen Berichtsrevisionen automatisch, ohne Moduswechsel oder separate Finanzaktualisierung."
+  ],
+  "自动检查季度财务": ["Automatically check quarterly financials", "Quartalsdaten automatisch prüfen"],
+  "财务自动更新结果": ["Automatic financial update results", "Ergebnisse der automatischen Finanzaktualisierung"],
+  "季度财务：自动检查 {0} 个源包，写入 / 刷新 {1} 条，跳过 {2} 个季度，失败 {3} 个季度。": [
+    "Quarterly financials: {0} source packages checked, {1} rows written/refreshed, {2} quarters skipped, {3} quarters failed.",
+    "Quartalsdaten: {0} Quellpakete geprüft, {1} Datensätze geschrieben/aktualisiert, {2} Quartale übersprungen, {3} Quartale fehlgeschlagen."
+  ],
+  "财务字段与自动更新检查": ["Financial fields and automatic update checks", "Finanzfelder und automatische Aktualisierungsprüfung"],
+  "公告日期未知：{0} 条；季度快照不保证是最初披露版本。": [
+    "Unknown publication dates: {0} rows; quarterly snapshots are not guaranteed to be the original disclosed versions.",
+    "Unbekannte Veröffentlichungsdaten: {0} Datensätze; Quartalsstände sind nicht garantiert die ursprünglich veröffentlichten Versionen."
+  ],
+  "全部映射字段缺失值：{0} 个。上游缺失不一定能通过重复下载补齐。": [
+    "Missing values across all mapped fields: {0}. Repeated downloads cannot necessarily fill source omissions.",
+    "Fehlende Werte in allen zugeordneten Feldern: {0}. Fehlende Quelldaten lassen sich nicht immer durch erneute Downloads ergänzen."
+  ],
+  "已检查": ["Checked", "Geprüft"],
+  "自动检查上游修订": ["Automatic source revision check", "Automatische Quellenrevisionsprüfung"],
+  "自动重解析缓存": ["Automatically reparse cache", "Vorhandene Dateien automatisch neu einlesen"],
+  "自动获取源包": ["Automatically fetch source package", "Quellpaket automatisch abrufen"],
+  "股票、ETF及其他行情分别统计；财务按季度期末统计并检查全部映射字段；PCF 按 ETF × 交易日统计。日期缺口不证明历史证券池完整。": [
+    "Stocks, ETFs and other prices are counted separately; financials use quarter ends and check all mapped fields; PCF uses ETF × trading day. Date gaps do not certify historical universe completeness.",
+    "Aktien, ETFs und andere Kurse werden getrennt gezählt; Finanzdaten nach Quartalsende mit Prüfung aller zugeordneten Felder; PCF nach ETF × Handelstag. Datumslücken bestätigen keine Vollständigkeit des historischen Wertpapieruniversums."
+  ],
   "查看数据源诊断（原文）": [
     "View source diagnostics (original)",
     "Quelldiagnose anzeigen (Original)"

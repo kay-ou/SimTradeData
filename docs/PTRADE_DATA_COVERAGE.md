@@ -82,6 +82,22 @@
 4. **不得伪造字段**：缺队列或交易编号时不能用普通成交反推成真实 L2；
    未知财务字段不能统一填零；涨跌停价不能无条件用昨收乘固定百分比。
 
+### 已观察证券资料与指数成分的版本
+
+DuckDB 的 `metadata_versions` 保留证券资料和指定日期指数成分的观察版本。
+通过 `DuckDBWriter` 更新资料或成分时，旧值和新值均留存；相同内容不重复记录，
+回退到较早内容会形成新的观察记录。已有数据库首次打开时仅按当前时间留存现有值，
+不把上市日或成分行日期当成首次观察时间。直接绕过 writer 的 SQL 更新不保证逐次留存。
+
+`writer.metadata_as_of(kind, record_key, observed_at)` 可读取指定观察时点已留存的版本。
+`kind` 为 `stock_metadata` 或 `index_constituents`，键分别为证券代码和
+`<指数代码>:<原始成分行日期>`；`observed_at` 必须带时区。早于首次观察时返回 `None`，
+不使用后来快照补造过去的证券池。完整导出包含 `metadata/metadata_versions.parquet`。
+
+版本留存不能恢复尚未取得的历史退市名单或官方成分生效档案。只读覆盖报告中的
+`historical_metadata` 显示全部本地版本的观察时间范围，`complete_universe_verified` 仍为 `false`。
+CN 完整包的 `manifest.json` 同样保留财报历史时点与证券池尚未完整验收的标记。
+
 ## 建议实施顺序
 
 1. 已完成可直接确认的财务字段映射；继续核验剩余字段的表口径、单位与历史公告可见性，保留现有批量季度下载路径。

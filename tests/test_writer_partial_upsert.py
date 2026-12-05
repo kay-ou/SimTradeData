@@ -4,6 +4,8 @@ from datetime import date
 
 import pandas as pd
 import pytest
+import json
+from datetime import datetime, timezone
 
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
@@ -168,6 +170,41 @@ def test_change_index_does_not_index_mutable_timestamp_and_repeated_updates_comm
         writer.commit()
     assert writer.conn.execute('SELECT COUNT(*) FROM data_change_log').fetchone() == (15,)
     assert writer.conn.execute('SELECT COUNT(*) FROM stocks').fetchone() == (15,)
+
+
+def test_metadata_versions_preserve_revisions_reversions_and_unknown_history(writer):
+    original = pd.DataFrame({"symbol": ["600519.SS"], "stock_name": ["original"], "listed_date": ["2001-08-27"]})
+    writer.write_stock_metadata(original)
+    first = writer.conn.execute("SELECT observed_at FROM metadata_versions").fetchone()[0]
+    writer.write_stock_metadata(pd.DataFrame({"symbol": ["600519.SS"], "stock_name": ["revised"]}))
+    writer.write_stock_metadata(original)
+    writer.write_stock_metadata(original)
+    rows = writer.conn.execute("SELECT payload FROM metadata_versions ORDER BY version_id").fetchall()
+    assert [json.loads(row[0])["stock_name"] for row in rows] == ["original", "revised", "original"]
+    assert writer.metadata_as_of("stock_metadata", "600519.SS", first)["stock_name"] == "original"
+    assert writer.metadata_as_of("stock_metadata", "600519.SS", datetime(2001, 8, 27, tzinfo=timezone.utc)) is None
+
+
+def test_index_constituent_versions_preserve_old_members_and_roll_back(writer):
+    writer.write_index_constituents("2026-09-30", "000300.SS", ["600519.SS"])
+    first = writer.conn.execute("SELECT observed_at FROM metadata_versions").fetchone()[0]
+    writer.write_index_constituents("2026-09-30", "000300.SS", ["600519.SS", "600000.SS"])
+    writer.begin()
+    writer.write_index_constituents("2026-09-30", "000300.SS", ["000001.SZ"])
+    writer.rollback()
+    assert writer.conn.execute("SELECT COUNT(*) FROM metadata_versions").fetchone() == (2,)
+    old = writer.metadata_as_of("index_constituents", "000300.SS:2026-09-30", first)
+    assert json.loads(old["symbols"]) == ["600519.SS"]
+    assert writer.metadata_as_of("index_constituents", "000300.SS:2026-09-30", datetime(2020, 1, 1, tzinfo=timezone.utc)) is None
+
+
+def test_existing_metadata_is_observed_now_without_backdating(tmp_path):
+    path = str(tmp_path / "legacy.duckdb")
+    with DuckDBWriter(path) as old:
+        old.conn.execute("INSERT INTO stock_metadata(symbol,listed_date) VALUES ('600519.SS','2001-08-27')")
+    with DuckDBWriter(path) as updated:
+        assert updated.conn.execute("SELECT COUNT(*) FROM metadata_versions").fetchone() == (1,)
+        assert updated.metadata_as_of("stock_metadata", "600519.SS", datetime(2001, 8, 27, tzinfo=timezone.utc)) is None
 
 
 def test_legacy_mutable_change_index_is_rebuilt_without_losing_rows(tmp_path):

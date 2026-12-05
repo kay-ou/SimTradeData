@@ -86,7 +86,7 @@ class JobManager:
         if catalogue['running'] or catalogue['error'] or catalogue['warnings']:
             if start is not None:
                 request['start_date'] = start
-            result.update(work_pending=True, status='ready', checking_etfs=catalogue['running'])
+            result.update(work_pending=True, daily_work_pending=True, status='ready', checking_etfs=catalogue['running'])
             return result
         from simtradedata.web.etf_catalogue import daily_etf_gaps
         import duckdb
@@ -96,12 +96,12 @@ class JobManager:
         candidates = [row['symbol'] for row in catalogue['etfs'] if row.get('local_daily') or row.get('listing_info', {}).get('state') not in {'pre_listing','not_established'}]
         from simtradedata.web.completeness import calendar_covers
         if candidates and not calendar_covers(self.data_dir, request['start_date'], request['end_date']):
-            result.update(work_pending=True, status='ready', needs_calendar=True)
+            result.update(work_pending=True, daily_work_pending=True, status='ready', needs_calendar=True)
             return result
         with duckdb.connect(str(database), read_only=True) as conn:
             gaps = daily_etf_gaps(conn, candidates, start or request['start_date'], request['end_date'])
         if gaps:
-            result.update(work_pending=True, status='ready')
+            result.update(work_pending=True, daily_work_pending=True, status='ready')
             result.setdefault('update_summary', {})['pending_etfs'] = len(gaps)
             if start is not None:
                 request['start_date'] = min(request['start_date'], min(first for first, _ in gaps.values()))
@@ -171,9 +171,12 @@ class JobManager:
             if plan['request']['dataset'] != 'export':
                 self.cache[key] = (time.monotonic(), plan["before"])
             root = Path(__file__).resolve().parents[2]
+            worker_args = [sys.executable, "-u", "-m", "simtradedata.web.operations", str(self.data_dir), str(request_file)]
+            if plan.get('daily_work_pending') is True:
+                worker_args.append('--daily-work-pending')
             try:
                 self.process = subprocess.Popen(
-                    [sys.executable, "-u", "-m", "simtradedata.web.operations", str(self.data_dir), str(request_file)],
+                    worker_args,
                     cwd=self.data_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                     env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONUTF8": "1", "PYTHONPATH": str(root) + os.pathsep + os.environ.get("PYTHONPATH", "")},
                     start_new_session=os.name != "nt",
@@ -197,7 +200,7 @@ class JobManager:
                             for field in ["downloaded_bytes", "total_bytes", "bytes_per_second"]:
                                 job.pop(field, None)
                         job.update({key: event[key] for key in ["stage", "message", "completed", "total", "written", "result",
-                                                              "downloaded_bytes", "total_bytes", "bytes_per_second", "overall_completed", "overall_total", "current_unit"] if key in event})
+                                                              "downloaded_bytes", "total_bytes", "bytes_per_second", "overall_completed", "overall_total", "current_unit", "unit_label"] if key in event})
                     else:
                         job["logs"].append(line[-2000:])
                         job["logs"] = job["logs"][-300:]

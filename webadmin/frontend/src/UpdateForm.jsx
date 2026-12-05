@@ -4,8 +4,8 @@ import { datasetNames, number } from './api';
 import EtfSelector from './EtfSelector';
 
 const descriptions = {
-  daily: '股票和ETF一起更新：自动补齐缺少的行情，已有数据跳过。',
-  fundamentals: '公司季度财报。自动检查缺失季度，已有文件优先复用。',
+  daily: '股票、ETF和季度财务一起更新，自动补缺并检查财报修订。',
+  fundamentals: '自动检查缺失季度和上游修订，未变的数据保留，缓存优先复用。',
   pcf: 'ETF每日申赎篮子和现金信息，用于申赎与套利；历史清单目前支持深市查询。',
   calendar: '真实交易日，用于判断哪些日期应该有数据。',
   refresh: '强制刷新会重新下载并更新范围内已有数据。',
@@ -42,6 +42,8 @@ export default function UpdateForm({ autoRange, onAutoRange, recommendation, for
         <p>{preview && form.dataset === 'fundamentals' && summary ? <>{t("优先复用 ")}<b>{number(summary.reuse_units)}</b>{t(" 个缓存包 · 需要下载 ")}<b>{number(summary.download_units)}</b>{t(" 个季度包")}</> : preview && form.dataset === 'pcf' && summary && !preview.needs_calendar ? <>{t("需要获取 ")}<b>{number(summary.download_units)}</b>{t(" 份清单，已有有效清单跳过。")}</> : partial ? t("已获取的数据已保存，未完成的证券可单独查看。") : preview && form.dataset === 'daily' ? preview.work_pending === false ? t("所选日期已同步，已有数据无需重复下载。") : t("只补缺少的数据，已有有效记录保留。") : preview ? <><b>{number(preview.existing_records)}</b>{t(" 条已有记录 · ")}<b>{number(preview.cached_files)}</b>{t(" 个本地缓存")}{preview.needs_calendar ? t(" · 更新时自动获取交易日历") : ''}</> : t("会优先使用已经下载的文件，保留已有有效数据。")}</p>
         {form.dataset !== 'daily' && <p className="field-help">{form.mode !== 'auto' ? t("已选择高级操作，将按下方设置更新范围内数据。") : form.dataset === 'daily' ? t("已有有效记录保留；无法获取的数据会在结果中说明。") : form.dataset === 'fundamentals' ? t("缓存包优先用于补齐；缓存若损坏会重新下载。已完整导入的季度跳过。") : form.dataset === 'pcf' ? t("先核对交易日历，已有有效的每日清单直接跳过。") : t("自动获取需要的真实交易日。")}</p>}
       </div>
+      {form.dataset === 'daily' && summary?.financial_quarters > 0 && <p className="notice">{t("行情与财务将一起更新：{0} 个季度待处理，其中 {1} 个需自动检查上游修订。", [number(summary.financial_quarters), number(summary.financial_source_checks)])}</p>}
+      {form.dataset === 'fundamentals' && summary?.source_checks > 0 && <p className="field-help">{t("自动检查 {0} 个季度的上游修订，内容未变时不重复入库。", [number(summary.source_checks)])}</p>}
       {partial && <button type="button" className="text-button" onClick={onTaskDetails}>{t("查看未完成名单")}</button>}
       {!!summary?.not_applicable_records && <p className="notice">{number(summary.not_applicable_records)}{t(" 条记录位于证券退出日及以后，已单独识别，不计作行情缺口。原记录保留。")}</p>}
       {!!summary?.quality_issues && <div className="notice"><p>{t("已有记录存在缺失或异常字段，智能更新不会因此重复下载整包。可定向修补，无法确认的记录会保留并报告。")}</p>{form.dataset === 'daily' && <><button type="button" className="secondary" disabled={pending || active} onClick={onRepair}>{t("修补不完整数据")}</button><button type="button" className="text-button" onClick={onCoverage}>{t("查看待核验数据")}</button></>}</div>}
@@ -55,9 +57,9 @@ export default function UpdateForm({ autoRange, onAutoRange, recommendation, for
       <div className="simple-period"><strong>{t("需要哪些日期？")}</strong><div className="period-shortcuts"><button type="button" className="secondary" onClick={() => period('recent')}>{t("最近三个月")}</button><button type="button" className="secondary" onClick={() => period('year')}>{t("今年")}</button><button type="button" className="secondary" onClick={() => period('all')}>{t("2015年至今")}</button></div></div>
       <div className="date-pair"><label>{t("开始日期")}<input type="date" required value={form.start_date} onChange={event => change('start_date', event.target.value)} /></label><label>{t("结束日期")}<input type="date" required value={form.end_date} onChange={event => change('end_date', event.target.value)} /></label></div>
         </>}
-        <label>{t("更新方式")}<select value={form.mode} onChange={event => { if (event.target.value !== 'auto') onAutoRange(false); change('mode', event.target.value); }}><option value="auto">{t("智能补齐（推荐，不重复下载已有数据）")}</option><option value="refresh" disabled={form.dataset === 'calendar'}>{t("强制重新下载（检查财报修订或替换旧数据）")}</option>{form.dataset === 'daily' && <option value="repair">{t("定向修补异常记录（缓存优先，备用源补充）")}</option>}<option value="reparse" disabled={['pcf', 'calendar'].includes(form.dataset)}>{t("只重新解析缓存")}</option></select></label>
+        <label>{t("更新方式")}<select value={form.mode} onChange={event => { if (event.target.value !== 'auto') onAutoRange(false); change('mode', event.target.value); }}><option value="auto">{t("智能补齐（推荐，不重复下载已有数据）")}</option><option value="refresh" disabled={form.dataset === 'calendar'}>{t("强制重新下载（忽略自动检查结果）")}</option>{form.dataset === 'daily' && <option value="repair">{t("定向修补异常记录（缓存优先，备用源补充）")}</option>}<option value="reparse" disabled={['pcf', 'calendar'].includes(form.dataset)}>{t("只重新解析缓存")}</option></select></label>
         {form.dataset === 'daily' && <label>{t("证券代码")}<input value={form.symbols} onChange={event => change('symbols', event.target.value)} placeholder={t("留空处理全部股票和 ETF")} /></label>}
-        <p className="field-help">{t("普通更新用智能补齐即可。只有需要追踪已下载财报的修订时才使用强制重新下载。")}</p>
+        <p className="field-help">{t("普通更新会自动补缺和检查财报修订，无需切换模式或单独更新财务。")}</p>
       </details>
     </form>
     <div className="other-data"><span>{t("其他数据")}</span>{['fundamentals', 'pcf'].map(key => <button type="button" className={form.dataset === key ? 'text-button selected' : 'text-button'} aria-pressed={form.dataset === key} disabled={pending || active} key={key} onClick={() => selectDataset(key)}>{t(datasetNames[key])}</button>)}</div>

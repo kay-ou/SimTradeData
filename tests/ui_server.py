@@ -54,6 +54,8 @@ if __name__ == "__main__":
     with nullcontext(existing) if existing else tempfile.TemporaryDirectory(prefix="simtrade-ui-") as directory:
         if not existing:
             seed(directory)
+            from tests.test_financial_auto import seed_primary as seed_financials
+            seed_financials(Path(directory))
             # The UI fixture also contains a November 17 stock bar. Verify its
             # calendar day and the synthetic ETFs' November 18 listing bound.
             with DuckDBWriter(str(Path(directory) / 'cn.duckdb')) as writer:

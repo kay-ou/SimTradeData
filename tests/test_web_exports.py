@@ -32,12 +32,16 @@ def test_export_preserves_unknown_gaps_and_includes_etfs_pcf_and_manifest(tmp_pa
     assert result['files']['stocks'] == 1 and result['files']['etfs'] == 1 and result['files']['etf_pcf'] == 1
     with tarfile.open(tmp_path / 'export/simtradedata-cn.tar.gz') as archive:
         assert {'stocks/600000.SS.parquet','stocks/159919.SZ.parquet','metadata/benchmark.parquet',
-                'etf_pcf/159919.SZ/2026-11-20.parquet','manifest.json'} <= set(archive.getnames())
+                'metadata/metadata_versions.parquet', 'etf_pcf/159919.SZ/2026-11-20.parquet','manifest.json'} <= set(archive.getnames())
+        versions = pd.read_parquet(io.BytesIO(archive.extractfile('metadata/metadata_versions.parquet').read()))
+        assert versions['observed_at'].notna().all()
         frame = pd.read_parquet(io.BytesIO(archive.extractfile('stocks/159919.SZ.parquet').read()))
         assert frame['date'].dt.strftime('%Y-%m-%d').tolist() == ['2026-11-17','2026-11-19']
         assert frame['close'].tolist() == [1.05,1.05]
         manifest = json.load(archive.extractfile('manifest.json'))
         assert manifest['package_format'] == 'simtrade-data-market-v1'
+        assert manifest['historical_evidence']['fundamentals_point_in_time_verified'] is False
+        assert manifest['historical_evidence']['complete_universe_verified'] is False
     assert not list((tmp_path / 'export').glob('.*-staging'))
 
 

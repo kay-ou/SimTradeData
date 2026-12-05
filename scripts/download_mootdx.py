@@ -37,7 +37,6 @@ from simtradedata.writers.duckdb_writer import DEFAULT_DB_PATH, DuckDBWriter  # 
 
 # Configuration
 OUTPUT_DIR = "data"
-LOG_FILE = "data/download_mootdx.log"
 LOCK_FILE = "data/.download_mootdx.lock"
 
 # Date range
@@ -48,15 +47,6 @@ END_DATE = None  # None means current date
 BATCH_SIZE = 20
 LATEST_COVERAGE_SKIP_RATIO = 0.95
 
-# Ensure log directory exists
-Path(LOG_FILE).parent.mkdir(parents=True, exist_ok=True)
-
-logging.basicConfig(
-    filename=LOG_FILE,
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    filemode="w",
-)
 logger = logging.getLogger(__name__)
 
 # Prevent infinite hangs on TDX server socket recv()
@@ -320,154 +310,26 @@ class MootdxDownloader:
 
         return success_count
 
-    # Number of recent quarters to always re-download (reports may still be
-    # updated, and TDX server hashes are unreliable across distributed nodes)
-    RECENT_QUARTERS_TO_REFRESH = 4
-
     def download_fundamentals_batch(
         self, start_date: str, end_date: str,
         refresh: bool = False,
     ) -> None:
-        """
-        Download batch financial data by quarter with incremental updates.
+        """Use the same validated, atomic quarter importer as the web UI."""
+        from simtradedata.web.coverage import quarter_dates
+        from simtradedata.web.operations import update_fundamentals
 
-        Uses Affair API which downloads one ZIP per quarter containing
-        all stocks' data - much more efficient than per-stock queries.
-
-        Incremental strategy:
-        - Recent quarters (last RECENT_QUARTERS_TO_REFRESH): always re-download
-          because financial reports may be updated after initial publication.
-        - Historical quarters: skip if already completed.
-        - refresh=True: force re-download all quarters.
-
-        TDX server hashes are NOT used for change detection because distributed
-        TDX servers return inconsistent hashes for the same file.
-        """
-        from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
-        from simtradedata.utils.ttm_calculator import get_quarters_in_range
-
-        quarters = get_quarters_in_range(start_date, end_date)
-        if not quarters:
+        units = quarter_dates(start_date, end_date)
+        if not units:
             print("  No quarters in date range")
             return
-
-        # Create affair fetcher (same download dir as unified_fetcher)
-        affair_fetcher = MootdxAffairFetcher(download_dir=self.download_dir)
-
-        print(f"  Total quarters: {len(quarters)}")
-        if refresh:
-            print("  Mode: refresh (re-download all quarters)")
-        else:
-            print(f"  Mode: incremental (refresh last {self.RECENT_QUARTERS_TO_REFRESH} quarters)")
-
-        # Get already completed quarters
-        completed_quarters = self.writer.get_completed_fundamental_quarters()
-
-        # Batch fetch remote file info (for availability check)
-        try:
-            remote_files = affair_fetcher.list_available_reports()
-            remote_hash_map = {f.get("filename"): f.get("hash") for f in remote_files}
-        except Exception as e:
-            logger.warning(f"Failed to fetch remote file list: {e}")
-            remote_hash_map = {}
-
-        # Determine which recent quarters should always be refreshed
-        recent_quarters = set(quarters[-self.RECENT_QUARTERS_TO_REFRESH:])
-
-        pending = []
-        skipped = 0
-
-        for year, quarter in quarters:
-            filename = affair_fetcher.get_quarter_filename(year, quarter)
-            remote_hash = remote_hash_map.get(filename)
-
-            if remote_hash is None:
-                # File not available on server
-                logger.info(f"File {filename} not available on TDX server")
-                continue
-
-            if refresh:
-                # Refresh mode: re-download everything
-                pending.append((year, quarter, filename, remote_hash))
-                continue
-
-            is_recent = (year, quarter) in recent_quarters
-            is_completed = (year, quarter) in completed_quarters
-
-            if is_completed and not is_recent:
-                # Historical completed quarter: skip
-                skipped += 1
-                continue
-
-            # New quarter or recent quarter: download
-            pending.append((year, quarter, filename, remote_hash))
-
-        if not pending:
-            print(f"  All {len(quarters)} quarters up-to-date ({skipped} completed)")
-            return
-
-        print(
-            f"  Pending: {len(pending)} (recent: {len(recent_quarters)}), skipped: {skipped}"
+        result = update_fundamentals(
+            self.db_path.parent,
+            {"request": {"mode": "refresh" if refresh else "incremental"},
+             "units": units, "unit_count": len(units)},
+            writer=self.writer, download_dir=self.download_dir,
         )
-
-        for qi, (year, quarter, filename, remote_hash) in enumerate(pending, 1):
-            print(f"\n  Quarter {qi}/{len(pending)}: {year}Q{quarter}")
-
-            try:
-                fund_df = self.unified_fetcher.fetch_fundamentals_for_quarter(
-                    year, quarter
-                )
-
-                if fund_df.empty:
-                    logger.warning(f"No fundamentals for {year}Q{quarter}")
-                    # Still mark as completed (empty is valid state)
-                    self.writer.mark_fundamental_quarter_completed(
-                        year, quarter, 0,
-                        filename=filename, file_hash=remote_hash or ""
-                    )
-                    continue
-
-                # Write per-stock fundamentals (INSERT OR REPLACE overwrites
-                # existing records safely, no need to delete old data first)
-                success_count = 0
-                if "code" in fund_df.columns:
-                    self.writer.begin()
-                    try:
-                        for code, group in fund_df.groupby("code"):
-                            try:
-                                # Convert code to PTrade format
-                                from simtradedata.utils.code_utils import (
-                                    convert_to_ptrade_code,
-                                )
-                                ptrade_code = convert_to_ptrade_code(
-                                    str(code), "qstock"
-                                )
-
-                                write_df = group.drop(columns=["code"])
-                                if "end_date" in write_df.columns:
-                                    write_df = write_df.sort_values("end_date")
-                                    write_df = write_df.set_index("end_date")
-
-                                self.writer.write_fundamentals(ptrade_code, write_df)
-                                success_count += 1
-                            except Exception as e:
-                                logger.warning(
-                                    f"Failed to write fundamentals for {code}: {e}"
-                                )
-
-                        # Record progress in same transaction
-                        self.writer.mark_fundamental_quarter_completed(
-                            year, quarter, success_count,
-                            filename=filename, file_hash=remote_hash or ""
-                        )
-                        self.writer.commit()
-                        print(f"    Completed: {success_count} stocks")
-                    except Exception:
-                        self.writer.rollback()
-                        raise
-
-            except Exception as e:
-                logger.error(f"Failed to download fundamentals {year}Q{quarter}: {e}")
+        if result["failed_units"]:
+            raise RuntimeError(f"Financial quarters failed: {result['failed_units']}")
 
     def fix_exrights_precision(self) -> int:
         """Correct bonus_ps precision using exchange reference prices.
@@ -643,13 +505,42 @@ def download_all_data(
     refresh_fundamentals: bool = False,
     skip_ohlcv: bool = True,
     skip_bonus_fix: bool = False,
+    db_path: str = None,
+    end_date: str = None,
+    fundamentals_only: bool = False,
+    reparse_fundamentals: bool = False,
 ):
     """
     Main mootdx download function.
 
     Auto-incremental: each symbol starts from MAX(date)+1.
     """
-    with ProcessLock(LOCK_FILE):
+    db_path = Path(db_path or DEFAULT_DB_PATH).resolve()
+    if fundamentals_only:
+        from simtradedata.web.coverage import quarter_dates
+        from simtradedata.web.operations import update_fundamentals
+
+        first = start_date or START_DATE
+        last = end_date or END_DATE or datetime.now().date().isoformat()
+        units = quarter_dates(first, last)
+        if not units:
+            raise ValueError("No completed quarter ends in date range")
+        cache_dir = Path(download_dir) if download_dir is not None else db_path.parent / "mootdx_financial"
+        if reparse_fundamentals:
+            missing = [day for day in units if not (cache_dir / f"gpcw{day.replace('-', '')}.zip").is_file()]
+            if missing:
+                raise ValueError(f"Missing cached financial quarters: {', '.join(missing)}")
+        with ProcessLock(str(db_path.parent / ".ui-update.lock")):
+            print(f"Database: {db_path}")
+            result = update_fundamentals(
+                db_path.parent,
+                {"request": {"mode": "reparse" if reparse_fundamentals else "refresh" if refresh_fundamentals else "auto"},
+                 "units": units, "unit_count": len(units)},
+                db_path=db_path, download_dir=str(cache_dir),
+            )
+        return result
+
+    with ProcessLock(LOCK_FILE), ProcessLock(str(db_path.parent / ".ui-update.lock")):
         print("=" * 70)
         print("SimTradeData Download (mootdx Source)")
         print("=" * 70)
@@ -663,7 +554,7 @@ def download_all_data(
         print("=" * 70)
 
         # Date range
-        end_date = (
+        end_date = datetime.strptime(end_date, "%Y-%m-%d").date() if end_date else (
             datetime.now().date()
             if END_DATE is None
             else datetime.strptime(END_DATE, "%Y-%m-%d").date()
@@ -676,13 +567,13 @@ def download_all_data(
         print(f"\nDate range: {start_date_str} ~ {end_date_str}")
 
         # Initialize downloader
-        db_path = Path(DEFAULT_DB_PATH)
         downloader = MootdxDownloader(
             db_path=str(db_path),
             skip_fundamentals=skip_fundamentals,
             download_dir=download_dir,
         )
         downloader.unified_fetcher.login()
+        failed_financial = []
 
         try:
             # Get stock list from mootdx
@@ -900,6 +791,7 @@ def download_all_data(
                     )
                 except Exception as e:
                     logger.error(f"Failed to download fundamentals: {e}")
+                    failed_financial.append({"unit": "fundamentals", "detail": str(e)})
 
             # Download global data
             print("\nDownloading global data...")
@@ -946,7 +838,7 @@ def download_all_data(
         print("Download Complete!")
         print("=" * 70)
 
-        db_file = Path(DEFAULT_DB_PATH)
+        db_file = db_path
         if db_file.exists():
             db_size = db_file.stat().st_size / (1024 * 1024)
             print(f"\nDatabase: {db_file}")
@@ -955,11 +847,24 @@ def download_all_data(
         if downloader.failed_stocks:
             print(f"\nFailed stocks: {len(downloader.failed_stocks)}")
             logger.info(f"Failed stocks: {downloader.failed_stocks}")
+        return {"failed_units": failed_financial}
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Download mootdx data to DuckDB (auto-incremental)"
+    )
+    parser.add_argument(
+        "--db-path", default=None, help="Target DuckDB database (default: data/cn.duckdb)",
+    )
+    parser.add_argument(
+        "--end-date", default=None, help="End date (YYYY-MM-DD, default: today)",
+    )
+    parser.add_argument(
+        "--fundamentals-only", action="store_true", help="Only import financial quarters; do not request quotes, exrights, calendar or indexes",
+    )
+    parser.add_argument(
+        "--reparse-fundamentals", action="store_true", help="With --fundamentals-only, reparse cached ZIPs without network access",
     )
     parser.add_argument(
         "--skip-fundamentals",
@@ -995,13 +900,45 @@ if __name__ == "__main__":
         help="Skip slow baostock preclose bonus_ps precision correction",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.fundamentals_only and args.skip_fundamentals:
+        parser.error("--fundamentals-only conflicts with --skip-fundamentals")
+    if args.reparse_fundamentals and not args.fundamentals_only:
+        parser.error("--reparse-fundamentals requires --fundamentals-only")
+    if args.reparse_fundamentals and args.refresh_fundamentals:
+        parser.error("--reparse-fundamentals conflicts with --refresh-fundamentals")
+    try:
+        first = datetime.strptime(args.start_date or START_DATE, "%Y-%m-%d").date()
+        last = datetime.strptime(args.end_date or END_DATE, "%Y-%m-%d").date() if args.end_date or END_DATE else datetime.now().date()
+        if first.isoformat() != (args.start_date or START_DATE) or first > last or last > datetime.now().date():
+            raise ValueError("Invalid date range")
+        if args.end_date and last.isoformat() != args.end_date:
+            raise ValueError("End date must be YYYY-MM-DD")
+    except ValueError as error:
+        parser.error(str(error))
 
-    download_all_data(
-        skip_fundamentals=args.skip_fundamentals,
-        start_date=args.start_date,
-        download_dir=args.download_dir,
-        refresh_fundamentals=args.refresh_fundamentals,
-        skip_ohlcv=args.skip_ohlcv,
-        skip_bonus_fix=args.skip_bonus_fix,
-    )
+    log_file = Path(args.db_path or DEFAULT_DB_PATH).resolve().parent / "download_mootdx.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=str(log_file), level=logging.INFO,
+                        format="%(asctime)s - %(levelname)s - %(message)s", filemode="a")
+    try:
+        result = download_all_data(
+            skip_fundamentals=args.skip_fundamentals,
+            start_date=args.start_date,
+            download_dir=args.download_dir,
+            refresh_fundamentals=args.refresh_fundamentals,
+            skip_ohlcv=args.skip_ohlcv,
+            skip_bonus_fix=args.skip_bonus_fix,
+            db_path=args.db_path,
+            end_date=args.end_date,
+            fundamentals_only=args.fundamentals_only,
+            reparse_fundamentals=args.reparse_fundamentals,
+        )
+    except (ValueError, RuntimeError) as error:
+        print(f"Download failed: {error}")
+        return 1
+    return 1 if result and result.get("failed_units") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

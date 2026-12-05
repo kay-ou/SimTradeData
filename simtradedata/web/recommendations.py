@@ -5,7 +5,7 @@ import duckdb
 
 from simtradedata.web.coverage import inspect_coverage
 from simtradedata.web.completeness import daily_database_pending
-from simtradedata.web.plans import build_plan, validate_request
+from simtradedata.web.plans import build_plan, validate_request, include_backtest_financials
 
 
 def recommend(data_dir, dataset, symbols=None):
@@ -44,6 +44,7 @@ def recommend(data_dir, dataset, symbols=None):
         # The DB check already determined pending work. Source files are read during import.
         plan = {"work_pending": pending, "cached_files": int((data_dir / "downloads" / "hsjday.zip").exists()),
                 "existing_records": coverage["datasets"][0]["records"], "needs_calendar": False, "update_summary": {"quality_issues": quality_issues, "not_applicable_records": not_applicable}}
+        include_backtest_financials(data_dir, plan, request)
     else:
         plan = build_plan(data_dir, request)
         if dataset in {"fundamentals", "pcf"} and plan["units"]:
@@ -51,6 +52,7 @@ def recommend(data_dir, dataset, symbols=None):
             request.update(start_date=min(dates), end_date=max(dates))
             plan = build_plan(data_dir, request)
     return {"request": request, "work_pending": plan["work_pending"], "cached_files": plan.get("cached_files", 0),
+            "daily_work_pending": plan.get("daily_work_pending"),
             "existing_records": plan["existing_records"], "needs_calendar": plan.get("needs_calendar", False),
             "update_summary": plan.get("update_summary"), "initialized": initialized, "scope_start": start, "scope_end": end.isoformat(),
             "explanation": "自动检测当前覆盖区间内的缺口和尾部更新；已有有效记录跳过。" if initialized else "首次获取使用项目默认范围（2015 年起），可在高级选项修改。"}

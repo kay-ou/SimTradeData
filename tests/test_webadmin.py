@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pandas as pd
 import pytest
+import hashlib
+from datetime import datetime, timezone
 
 from simtradedata.web.coverage import inspect_coverage
 from simtradedata.web.jobs import JobManager
@@ -30,6 +32,29 @@ def request(**kwargs):
             "end_date": "2026-11-20", "symbols": [], **kwargs}
 
 
+def record_fixture_source_checks(directory):
+    with DuckDBWriter(str(directory / "cn.duckdb")) as writer:
+        for file in (directory / "mootdx_financial").glob("gpcw*.zip"):
+            day = file.stem[4:]
+            writer.conn.execute("INSERT OR REPLACE INTO fundamentals_source_checks VALUES (?,?,?,?)",
+                                [int(day[:4]), int(day[4:6]) // 3, datetime.now(timezone.utc), hashlib.sha256(file.read_bytes()).hexdigest()])
+
+
+def seed_current_financials(directory):
+    from simtradedata.web.coverage import quarter_dates
+    from simtradedata.web.cache_state import file_signature, financial_signature
+    cache = directory / "mootdx_financial"
+    cache.mkdir(exist_ok=True)
+    with DuckDBWriter(str(directory / "cn.duckdb")) as writer:
+        for day in quarter_dates("2015-01-01", "2026-11-20"):
+            file = cache / f"gpcw{day.replace('-', '')}.zip"
+            file.write_bytes(b"verified source fixture")
+            writer.conn.execute("INSERT OR REPLACE INTO fundamentals(symbol,date,total_assets) VALUES ('600000.SS',?,100)", [day])
+            writer.mark_fundamental_quarter_completed(int(day[:4]), int(day[5:7]) // 3, 1, filename=file.name,
+                                                     file_hash="local:" + file_signature(file) + financial_signature())
+    record_fixture_source_checks(directory)
+
+
 @pytest.mark.parametrize("change", [
     {"command": "echo bad"}, {"dataset": "shell"}, {"mode": "delete"},
     {"start_date": "bad"}, {"end_date": "2026-11-17"}, {"end_date": "2099-01-01"},
@@ -48,6 +73,50 @@ def test_empty_coverage_does_not_create_database(tmp_path):
     assert all(row["records"] == 0 for row in result["datasets"])
     assert not (tmp_path / "cn.duckdb").exists()
     assert not result["calendar_available"]
+
+
+def test_coverage_cli_uses_selected_database_without_migrating_it(tmp_path, capsys):
+    import duckdb
+    from simtradedata.web.coverage import main
+
+    database = tmp_path / "legacy.duckdb"
+    with duckdb.connect(str(database)) as conn:
+        conn.execute("CREATE TABLE fundamentals(symbol VARCHAR,date DATE,total_assets DOUBLE)")
+        conn.execute("INSERT INTO fundamentals VALUES ('600519.SS','2026-09-30',100)")
+    before = database.read_bytes()
+    assert main(["--data-dir", str(tmp_path), "--db-path", str(database),
+                 "--start-date", "2026-07-01", "--end-date", "2026-09-30"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["database"] == str(database)
+    financial = result["datasets"][1]
+    assert financial["publication_unknown"] == 1
+    assert "trading_assets" in financial["missing_mapped_columns"]
+    assert database.read_bytes() == before
+    assert not (tmp_path / "cn.duckdb").exists()
+
+
+@pytest.mark.parametrize('override', [False, True])
+def test_coverage_uses_selected_database_cache_and_preserves_override(tmp_path, capsys, override):
+    from simtradedata.web.coverage import main
+    data_dir = tmp_path / 'default'
+    database = tmp_path / 'selected' / 'cn.duckdb'
+    cache = tmp_path / 'override' if override else database.parent / 'mootdx_financial'
+    cache.mkdir(parents=True)
+    (cache / 'gpcw20260930.zip').write_bytes(b'available cached quarter')
+    with DuckDBWriter(str(database)) as writer:
+        writer.conn.execute("INSERT INTO fundamentals(symbol,date,total_assets) VALUES ('600000.SS','2026-09-30',100)")
+        writer.mark_fundamental_quarter_completed(2026, 3, 1)
+    before = database.read_bytes()
+    args = ['--data-dir', str(data_dir), '--db-path', str(database),
+            '--start-date', '2026-07-01', '--end-date', '2026-09-30']
+    if override:
+        args.extend(['--download-dir', str(cache)])
+    assert main(args) == 0
+    financial = json.loads(capsys.readouterr().out)['datasets'][1]
+    assert financial['quarter_imports'][0]['status'] == 'reparse'
+    assert financial['quarter_imports'][0]['cached'] is True
+    assert database.read_bytes() == before
+    assert not (data_dir / 'cn.duckdb').exists()
 
 
 def test_coverage_counts_real_gaps_and_missing_values(tmp_path):
@@ -196,6 +265,123 @@ def test_financial_reparse_populates_new_fields_and_commits_quarter(tmp_path, mo
         assert conn.execute("SELECT year, quarter, stock_count FROM fundamentals_progress").fetchone() == (2026, 3, 1)
 
 
+def test_financial_coverage_reports_mapping_drift_all_fields_and_unknown_publication(tmp_path):
+    from simtradedata.web.cache_state import financial_signature, file_signature
+
+    cache = tmp_path / "mootdx_financial"
+    cache.mkdir()
+    source = cache / "gpcw20260930.zip"
+    source.write_bytes(b"fixture")
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.conn.execute("INSERT INTO fundamentals(symbol,date,total_assets) VALUES ('600519.SS','2026-09-30',100)")
+        writer.mark_fundamental_quarter_completed(2026, 3, 1, filename=source.name, file_hash="old mapping")
+    financial = inspect_coverage(tmp_path, "2026-07-01", "2026-09-30")["datasets"][1]
+    assert financial["quarter_imports"][0]["status"] == "reparse"
+    assert financial["publication_unknown"] == 1
+    assert financial["point_in_time_verified"] is False
+    assert any(field["field"] == "trading_assets" and field["missing"] == 1 for field in financial["mapped_null_fields"])
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.mark_fundamental_quarter_completed(2026, 3, 1, filename=source.name, file_hash="local:" + file_signature(source) + financial_signature())
+    financial = inspect_coverage(tmp_path, "2026-07-01", "2026-09-30")["datasets"][1]
+    assert financial["quarter_imports"][0]["status"] == "check_source"
+
+
+def test_financial_auto_repairs_deleted_rows_from_matching_cache(tmp_path, monkeypatch):
+    import numpy as np
+    from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
+    from simtradedata.web.cache_state import financial_signature, file_signature
+    from simtradedata.web import operations
+
+    cache = tmp_path / "mootdx_financial"
+    cache.mkdir()
+    source = cache / "gpcw20260930.zip"
+    source.write_bytes(b"two companies")
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.conn.execute("INSERT INTO fundamentals(symbol,date,total_assets) VALUES ('600519.SS','2026-09-30',100)")
+        writer.mark_fundamental_quarter_completed(2026, 3, 2, filename=source.name,
+                                                 file_hash="local:" + file_signature(source) + financial_signature())
+    raw = pd.DataFrame(np.zeros((2, 659)), index=["600519", "600000"])
+    raw.iloc[:, 0] = 260930
+    raw.iloc[:, 40] = [100, 200]
+    monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *args: raw)
+    monkeypatch.setattr(operations, "fetch_financial_with_progress", lambda *args: pytest.fail("Matching cache must repair rows offline"))
+    record_fixture_source_checks(tmp_path)
+    plan = build_plan(tmp_path, request(dataset="fundamentals", mode="auto", start_date="2026-07-01", end_date="2026-09-30"))
+    assert plan["units"] == ["2026-09-30"]
+    result = operations.update_fundamentals(tmp_path, plan)
+    assert result["failed_units"] == [] and result["written"] == 2
+    assert build_plan(tmp_path, plan["request"])["work_pending"] is False
+
+
+def test_financial_source_refresh_keeps_previous_snapshot(tmp_path, monkeypatch):
+    from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
+    from simtradedata.web import operations
+
+    cache = tmp_path / "mootdx_financial"
+    cache.mkdir()
+    source = cache / "gpcw20260930.zip"
+    source.write_bytes(b"previous snapshot")
+    frame = pd.DataFrame({"code": ["600519"], "end_date": pd.to_datetime(["2026-09-30"]), "total_assets": [100]})
+    monkeypatch.setattr(MootdxAffairFetcher, "list_available_reports", lambda *args: [])
+    def fetch(*args):
+        source.write_bytes(b"revised snapshot")
+        return frame
+    monkeypatch.setattr(operations, "fetch_financial_with_progress", fetch)
+    plan = build_plan(tmp_path, request(dataset="fundamentals", mode="refresh", start_date="2026-07-01", end_date="2026-09-30"))
+    assert operations.update_fundamentals(tmp_path, plan)["failed_units"] == []
+    versions = sorted((cache / "history" / "2026-09-30").glob("*.zip"))
+    assert {path.read_bytes() for path in versions} == {b"previous snapshot", b"revised snapshot"}
+    for path in versions:
+        receipt = json.loads(path.with_suffix(".json").read_text())
+        assert receipt["retrieved_at_utc"] is None
+        assert receipt["first_observed_at_utc"]
+        assert receipt["point_in_time_verified"] is False
+    receipts = {path: path.with_suffix(".json").read_bytes() for path in versions}
+    assert operations.update_fundamentals(tmp_path, plan)["failed_units"] == []
+    assert all(path.with_suffix(".json").read_bytes() == content for path, content in receipts.items())
+
+
+def test_pcf_invalid_download_preserves_valid_existing_archive(tmp_path, monkeypatch):
+    from tests.ui_server import seed
+    from simtradedata.web.operations import update_pcf
+    import simtradedata.fetchers.etf_pcf_fetcher as pcf
+
+    seed(tmp_path)
+    path = tmp_path / "etf_pcf" / "159919.SZ" / "2026-11-20.parquet"
+    before = path.read_bytes()
+    invalid = pd.read_parquet(path)
+    invalid["date"] = "2026-11-19"
+    class Fetcher:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def fetch_pcf(self, symbol, day): return invalid
+    monkeypatch.setattr(pcf, "EtfPcfFetcher", Fetcher)
+    plan = build_plan(tmp_path, request(dataset="pcf", mode="refresh", symbols=["159919.SZ"], start_date="2026-11-20"))
+    result = update_pcf(tmp_path, plan)
+    assert len(result["failed_units"]) == 1 and result["written"] == 0
+    assert path.read_bytes() == before
+    assert not path.with_suffix(".parquet.tmp").exists()
+
+
+def test_pcf_corrupt_parquet_is_downloaded_again(tmp_path, monkeypatch):
+    from tests.ui_server import seed
+    from simtradedata.web.operations import update_pcf
+    import simtradedata.fetchers.etf_pcf_fetcher as pcf
+
+    seed(tmp_path)
+    path = tmp_path / "etf_pcf" / "159919.SZ" / "2026-11-20.parquet"
+    valid = pd.read_parquet(path)
+    path.write_bytes(b"corrupt parquet")
+    class Fetcher:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def fetch_pcf(self, symbol, day): return valid
+    monkeypatch.setattr(pcf, "EtfPcfFetcher", Fetcher)
+    plan = build_plan(tmp_path, request(dataset="pcf", symbols=["159919.SZ"], start_date="2026-11-20"))
+    result = update_pcf(tmp_path, plan)
+    assert result["failed_units"] == [] and result["written"] == 301
+
+
 def test_pcf_incremental_repairs_invalid_archive_then_skips_valid_one(tmp_path, monkeypatch):
     from tests.ui_server import seed
     from simtradedata.web.operations import update_pcf
@@ -253,7 +439,7 @@ def test_smart_daily_reuses_cache_without_network_and_never_replaces_rows(tmp_pa
     assert repeat['written'] == 0 and repeat['skipped'] == 1
     assert repeat['timings']['archive_parse'] == 0
     assert not (tmp_path / "downloads" / "hsjday.inventory.json").exists()
-    assert build_plan(tmp_path, request(mode="auto"))["work_pending"] is False
+    assert build_plan(tmp_path, request(mode="auto"))["daily_work_pending"] is False
 
 
 def test_unchanged_stale_package_is_not_downloaded_and_missing_day_stays_unresolved(tmp_path, monkeypatch):
@@ -318,6 +504,7 @@ def test_smart_financial_reparses_old_cache_once_then_skips_it(tmp_path, monkeyp
         return raw
     monkeypatch.setattr(MootdxAffairFetcher, "parse_local", parse)
     monkeypatch.setattr(MootdxAffairFetcher, "list_available_reports", lambda *args: pytest.fail("Cached financial package must avoid network"))
+    record_fixture_source_checks(tmp_path)
     plan = build_plan(tmp_path, request(dataset="fundamentals", mode="auto", start_date="2026-07-01"))
     assert update_fundamentals(tmp_path, plan)["written"] == 1
     second = update_fundamentals(tmp_path, plan)
@@ -333,6 +520,7 @@ def test_noop_does_not_launch_process_or_create_task(tmp_path, monkeypatch):
     import simtradedata.web.jobs as jobs
 
     seed(tmp_path)
+    seed_current_financials(tmp_path)
     update_daily(tmp_path, build_plan(tmp_path, request(mode="auto")))
     manager = JobManager(tmp_path)
     preview = manager.preview(request(mode="auto"))
@@ -342,6 +530,62 @@ def test_noop_does_not_launch_process_or_create_task(tmp_path, monkeypatch):
     assert manager.list_jobs() == []
 
 
+@pytest.mark.parametrize('available', [True, False])
+def test_worker_preserves_catalogue_etf_gaps_when_stock_dates_are_complete(tmp_path, monkeypatch, available):
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tests.ui_server import seed
+    from simtradedata.web import jobs, operations
+
+    seed(tmp_path)
+    seed_current_financials(tmp_path)
+    body = request(mode='auto')
+    operations.update_daily(tmp_path, build_plan(tmp_path, body))
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.write_market_data('551000.SS', pd.DataFrame(
+            {'open': 1., 'high': 1.1, 'low': .9, 'close': 1., 'volume': 100., 'money': 100.},
+            index=pd.to_datetime(['2026-11-20'])))
+        writer.conn.execute("INSERT INTO stock_metadata(symbol,listed_date) VALUES ('551000.SS','2026-11-18')")
+    assert build_plan(tmp_path, body)['daily_work_pending'] is False
+    catalogue = [{'symbol': '551000.SS'}]
+    monkeypatch.setattr('simtradedata.web.etf_catalogue.load_etfs', lambda: (catalogue, []))
+    monkeypatch.setattr('simtradedata.etf_research.pending', lambda *args: False)
+    monkeypatch.setattr(operations, 'update_etf_research', lambda *args: {'failed_units': []})
+    monkeypatch.setattr('simtradedata.web.etf_listing.fetch_etf_listing_info', lambda *args: None)
+    fetcher = Mock()
+    fetcher.__enter__ = Mock(return_value=fetcher)
+    fetcher.__exit__ = Mock(return_value=False)
+    fetcher.fetch_daily_bars.return_value = pd.DataFrame({
+        'date': pd.to_datetime(['2026-11-18', '2026-11-19']), 'open': 1., 'high': 1.1,
+        'low': .9, 'close': 1., 'volume': 100., 'amount': 100.}) if available else pd.DataFrame()
+    monkeypatch.setattr('simtradedata.fetchers.mootdx_fetcher.MootdxFetcher', lambda: fetcher)
+
+    def run_worker(args, **kwargs):
+        output = StringIO()
+        with redirect_stdout(output):
+            code = operations.main(args[4:])
+        output.seek(0)
+        return Mock(stdout=output, wait=Mock(return_value=code))
+
+    monkeypatch.setattr(jobs.subprocess, 'Popen', run_worker)
+    manager = JobManager(tmp_path)
+    manager.etf_catalogue = Mock(get=lambda: {
+        'running': False, 'error': None, 'warnings': [], 'etfs': catalogue})
+    preview = manager.preview(body)
+    assert preview['daily_work_pending'] is True
+    manager.start(preview['plan_id'])
+    deadline = time.monotonic() + 5
+    while manager.active and time.monotonic() < deadline:
+        time.sleep(.01)
+    job = manager.list_jobs()[0]
+    assert job['status'] == ('completed' if available else 'failed')
+    fetcher.fetch_daily_bars.assert_called_once_with('551000.SS', '2026-11-18', '2026-11-19')
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        count = writer.conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='551000.SS'").fetchone()[0]
+    assert count == (3 if available else 1)
+    assert manager.preview(body)['work_pending'] is not available
+
+
 def test_completion_is_invalidated_by_missing_database_rows(tmp_path):
     import duckdb
     from tests.ui_server import seed
@@ -349,10 +593,10 @@ def test_completion_is_invalidated_by_missing_database_rows(tmp_path):
 
     seed(tmp_path)
     update_daily(tmp_path, build_plan(tmp_path, request(mode="auto")))
-    assert build_plan(tmp_path, request(mode="auto"))["work_pending"] is False
+    assert build_plan(tmp_path, request(mode="auto"))["daily_work_pending"] is False
     with duckdb.connect(str(tmp_path / "cn.duckdb")) as conn:
         conn.execute("DELETE FROM stocks WHERE date='2026-11-20'")
-    assert build_plan(tmp_path, request(mode="auto"))["work_pending"] is True
+    assert build_plan(tmp_path, request(mode="auto"))["daily_work_pending"] is True
     assert not (tmp_path / "downloads" / "completed_scopes.json").exists()
 
 
@@ -373,7 +617,7 @@ def test_smart_daily_repairs_missing_values_from_cache_without_losing_other_fiel
     assert update_daily(tmp_path, plan)["written"] == 3
     with duckdb.connect(str(tmp_path / "cn.duckdb"), read_only=True) as conn:
         assert conn.execute("SELECT money, high_limit FROM stocks WHERE date='2026-11-19'").fetchone() == (10500, 15)
-    assert build_plan(tmp_path, request(mode="auto"))["work_pending"] is False
+    assert build_plan(tmp_path, request(mode="auto"))["daily_work_pending"] is False
 
 
 @pytest.mark.parametrize("damage", ["invalid", "truncated"])
@@ -419,7 +663,7 @@ def test_recommendation_detects_gaps_from_actual_rows(tmp_path, monkeypatch):
     with duckdb.connect(str(tmp_path / 'cn.duckdb')) as conn:
         conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) SELECT symbol, DATE '2026-11-18', open, high, low, close, volume, money FROM stocks WHERE date='2026-11-19'")
         conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) SELECT symbol, DATE '2026-11-20', open, high, low, close, volume, money FROM stocks WHERE date='2026-11-19'")
-    assert not recommendations.recommend(tmp_path, 'daily')['work_pending']
+    assert not recommendations.recommend(tmp_path, 'daily')['daily_work_pending']
     with duckdb.connect(str(tmp_path / 'cn.duckdb')) as conn:
         conn.execute("DELETE FROM stocks WHERE date='2026-11-19'")
     result = recommendations.recommend(tmp_path, 'daily')
@@ -496,9 +740,10 @@ def test_financial_summary_distinguishes_cache_reuse_and_download(tmp_path):
     folder.mkdir()
     for day in ['20260331', '20260630']:
         (folder / f'gpcw{day}.zip').write_bytes(b'fixture')
+    record_fixture_source_checks(tmp_path)
     body = request(dataset='fundamentals', mode='auto', start_date='2026-01-01', end_date='2026-09-30')
     summary = build_plan(tmp_path, body)['update_summary']
-    assert summary == {'quality_issues': 0, 'pending_units': 3, 'reuse_units': 2, 'download_units': 1, 'unit_label': '季度'}
+    assert summary == {'quality_issues': 0, 'pending_units': 3, 'reuse_units': 2, 'download_units': 1, 'unit_label': '季度', 'source_checks': 1}
     assert build_plan(tmp_path, {**body, 'mode': 'refresh'})['update_summary']['download_units'] == 3
 
 
@@ -526,11 +771,12 @@ def test_quality_warning_does_not_repeat_completed_daily_download(tmp_path):
     from simtradedata.web.operations import update_daily
     from simtradedata.web.recommendations import recommend
     seed(tmp_path)
+    seed_current_financials(tmp_path)
     update_daily(tmp_path, build_plan(tmp_path, request(mode='auto')))
     with duckdb.connect(str(tmp_path / 'cn.duckdb')) as conn:
         conn.execute("UPDATE stocks SET volume=NULL,money=NULL WHERE date='2026-11-19'")
     plan = build_plan(tmp_path, request(mode='auto'))
-    assert not plan['work_pending']
+    assert not plan['daily_work_pending']
     assert plan['update_summary']['quality_issues'] == 1
     recommended = recommend(tmp_path, 'daily')
     assert not recommended['work_pending']

@@ -371,3 +371,74 @@ def test_skip_bonus_fix_does_not_call_baostock_correction(monkeypatch, tmp_path)
     download_mootdx.download_all_data(skip_ohlcv=True, skip_bonus_fix=True)
 
     assert FakeDownloader.last.fixed_exrights is False
+
+
+@pytest.mark.parametrize("mode_args", [["--reparse-fundamentals"], []])
+def test_financial_only_cli_reparses_cache_in_selected_database(monkeypatch, tmp_path, mode_args):
+    import numpy as np
+    from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
+
+    database = tmp_path / "selected.duckdb"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "gpcw20260930.zip").write_bytes(b"financial fixture")
+    with DuckDBWriter(str(database)) as writer:
+        writer.conn.execute("INSERT INTO stocks(symbol,date,close) VALUES ('600519.SS','2026-09-30',10)")
+        writer.conn.execute("INSERT INTO fundamentals(symbol,date,total_assets) VALUES ('600519.SS','2026-09-30',1)")
+        writer.mark_fundamental_quarter_completed(2026, 3, 1)
+        if not mode_args:
+            import hashlib
+            from datetime import datetime, timezone
+            writer.conn.execute("INSERT INTO fundamentals_source_checks VALUES (2026,3,?,?)",
+                                [datetime.now(timezone.utc), hashlib.sha256((cache / "gpcw20260930.zip").read_bytes()).hexdigest()])
+    raw = pd.DataFrame(np.zeros((1, 659)), index=["600519"])
+    raw.iloc[0, 0] = 260930
+    raw.iloc[0, 40] = 100
+    raw.iloc[0, 501] = 1.25
+    monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *args: raw)
+    monkeypatch.setattr(MootdxAffairFetcher, "list_available_reports", lambda *args: pytest.fail("Reparse must be offline"))
+    monkeypatch.setattr(download_mootdx, "MootdxDownloader", lambda **kwargs: pytest.fail("Financial-only must not initialize quote sources"))
+    assert download_mootdx.main([
+        "--db-path", str(database), "--download-dir", str(cache),
+        "--fundamentals-only", *mode_args,
+        "--start-date", "2026-07-01", "--end-date", "2026-09-30",
+    ]) == 0
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT total_assets,diluted_eps FROM fundamentals").fetchone() == (100, 1.25)
+        assert writer.conn.execute("SELECT close FROM stocks").fetchone() == (10,)
+    assert not (tmp_path / "cn.duckdb").exists()
+
+
+def test_financial_only_cli_failure_rolls_back_and_returns_nonzero(monkeypatch, tmp_path):
+    from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
+
+    cache = tmp_path / "mootdx_financial"
+    cache.mkdir()
+    (cache / "gpcw20260930.zip").write_bytes(b"fixture")
+    frame = pd.DataFrame({"code": ["600519", "invalid"], "end_date": pd.to_datetime(["2026-09-30"] * 2), "total_assets": [100, 200]})
+    monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *args: frame)
+    monkeypatch.setattr(MootdxAffairFetcher, "_convert_to_ptrade_format", lambda self, raw: raw)
+    database = tmp_path / "cn.duckdb"
+    with DuckDBWriter(str(database)) as writer:
+        writer.conn.execute("INSERT INTO fundamentals(symbol,date,total_assets) VALUES ('600519.SS','2026-09-30',1)")
+    assert download_mootdx.main([
+        "--db-path", str(database), "--fundamentals-only", "--reparse-fundamentals",
+        "--start-date", "2026-07-01", "--end-date", "2026-09-30",
+    ]) == 1
+    with DuckDBWriter(str(database)) as writer:
+        assert writer.conn.execute("SELECT total_assets FROM fundamentals").fetchall() == [(1,)]
+        assert writer.conn.execute("SELECT COUNT(*) FROM fundamentals_progress").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("args", [
+    ["--fundamentals-only", "--skip-fundamentals"],
+    ["--reparse-fundamentals"],
+    ["--fundamentals-only", "--reparse-fundamentals", "--refresh-fundamentals"],
+    ["--start-date", "2026-10-01", "--end-date", "2026-09-30"],
+    ["--start-date", "bad"],
+])
+def test_cli_rejects_invalid_intents_before_opening_database(monkeypatch, args):
+    monkeypatch.setattr(download_mootdx, "download_all_data", lambda **kwargs: pytest.fail("Invalid CLI must not write"))
+    with pytest.raises(SystemExit) as error:
+        download_mootdx.main(args)
+    assert error.value.code == 2

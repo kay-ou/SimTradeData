@@ -12,7 +12,7 @@ import logging
 import math
 import os
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
@@ -304,6 +304,8 @@ class DuckDBWriter:
 
         self.conn = duckdb.connect(str(self.db_path))
         self._init_schema()
+        self._record_metadata_versions("stock_metadata", None)
+        self._record_metadata_versions("index_constituents", None)
 
         logger.info(f"DuckDBWriter initialized: {self.db_path}")
 
@@ -425,6 +427,18 @@ class DuckDBWriter:
         """)
         self._migrate_stock_metadata()
 
+        self.conn.execute("CREATE SEQUENCE IF NOT EXISTS metadata_version_seq")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS metadata_versions (
+                version_id BIGINT PRIMARY KEY DEFAULT nextval('metadata_version_seq'),
+                kind VARCHAR NOT NULL,
+                record_key VARCHAR NOT NULL,
+                payload_hash VARCHAR NOT NULL,
+                payload VARCHAR NOT NULL,
+                observed_at TIMESTAMPTZ NOT NULL
+            )
+        """)
+
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS benchmark (
                 date DATE PRIMARY KEY,
@@ -490,6 +504,12 @@ class DuckDBWriter:
 
         # Migrate existing table: add filename and file_hash columns if missing
         self._migrate_fundamentals_progress()
+
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS fundamentals_source_checks (
+            year INTEGER NOT NULL, quarter INTEGER NOT NULL,
+            checked_at TIMESTAMPTZ NOT NULL, source_sha256 VARCHAR NOT NULL,
+            PRIMARY KEY(year, quarter)
+        )""")
 
         # Money flow data (from EastMoney)
         self.conn.execute("""
@@ -878,6 +898,7 @@ class DuckDBWriter:
         """Record metadata-only symbol changes for delta export."""
         if not symbols:
             return
+        self._record_metadata_versions("stock_metadata", symbols)
         changes = pd.DataFrame({"table_name": "stock_metadata", "symbol": sorted(set(symbols))})
         changes["date"] = pd.to_datetime("1900-01-01").date()
         self.conn.register("_metadata_change_rows", changes)
@@ -1249,6 +1270,8 @@ class DuckDBWriter:
         ]
         available = [c for c in columns if c in df.columns]
         df = df[available]
+        symbols = df["symbol"].dropna().astype(str).tolist()
+        self._record_metadata_versions("stock_metadata", symbols)
 
         cols_str = ", ".join(available)
         updates = ", ".join(f"{column}=EXCLUDED.{column}" for column in available if column != "symbol")
@@ -1268,6 +1291,8 @@ class DuckDBWriter:
     ) -> None:
         """Write index constituents for a specific date"""
         symbols_json = json.dumps(symbols, ensure_ascii=False)
+        key = f"{index_code}:{date}"
+        self._record_metadata_versions("index_constituents", [key])
 
         self.conn.execute(
             """
@@ -1276,6 +1301,35 @@ class DuckDBWriter:
         """,
             [date, index_code, symbols_json],
         )
+        self._record_metadata_versions("index_constituents", [key])
+
+    def _record_metadata_versions(self, table: str, keys: Optional[List[str]]) -> None:
+        """Retain observed metadata changes, including a later reversion."""
+        if table not in {"stock_metadata", "index_constituents"}:
+            raise ValueError("Unsupported metadata kind")
+        key = "t.symbol" if table == "stock_metadata" else "t.index_code || ':' || t.date"
+        self.conn.execute(f"""
+            INSERT INTO metadata_versions(kind, record_key, payload_hash, payload, observed_at)
+            SELECT ?, {key}, sha256(to_json(t)::VARCHAR), to_json(t)::VARCHAR, ?
+            FROM {table} t WHERE (?::VARCHAR[] IS NULL OR {key} IN (SELECT unnest(?::VARCHAR[])))
+            AND sha256(to_json(t)::VARCHAR) IS DISTINCT FROM (
+                SELECT v.payload_hash FROM metadata_versions v
+                WHERE v.kind=? AND v.record_key={key}
+                ORDER BY v.version_id DESC LIMIT 1)
+        """, [table, datetime.now(timezone.utc), keys, keys, table])
+
+    def metadata_as_of(self, kind: str, record_key: str, observed_at: datetime) -> Optional[dict]:
+        """Return only a version observed by the requested time; no backfill."""
+        if kind not in {"stock_metadata", "index_constituents"}:
+            raise ValueError("Unsupported metadata kind")
+        if observed_at.tzinfo is None:
+            raise ValueError("Observation time must include a timezone")
+        row = self.conn.execute("""
+            SELECT payload FROM metadata_versions
+            WHERE kind=? AND record_key=? AND observed_at<=?
+            ORDER BY version_id DESC LIMIT 1
+        """, [kind, record_key, observed_at]).fetchone()
+        return json.loads(row[0]) if row else None
 
     def write_stock_status(
         self, date: str, status_type: str, symbols: List[str]
@@ -2958,6 +3012,7 @@ class DuckDBWriter:
             UNION SELECT DISTINCT symbol FROM stocks
             ON CONFLICT(symbol) DO NOTHING
         """)
+        self._record_metadata_versions("stock_metadata", None)
 
     def _stock_coverage(self, market: str):
         predicate = f"WHERE {self._cn_stock_filter_sql('s0.symbol')}" if market == "cn" else "WHERE TRUE"
@@ -3001,6 +3056,12 @@ class DuckDBWriter:
             self.conn.execute(f"""
                 COPY stock_metadata TO '{output_dir / "stock_metadata.parquet"}'
                 (FORMAT PARQUET, CODEC 'ZSTD')
+            """)
+
+        if self.conn.execute("SELECT COUNT(*) FROM metadata_versions").fetchone()[0]:
+            self.conn.execute(f"""
+                COPY (SELECT * FROM metadata_versions ORDER BY version_id)
+                TO '{output_dir / "metadata_versions.parquet"}' (FORMAT PARQUET, CODEC 'ZSTD')
             """)
 
         # Merge local histories, preferring stock-table bars for overlapping dates.
@@ -3096,6 +3157,12 @@ class DuckDBWriter:
             "description": f"SimTradeData export ({stock_count} stocks)",
             "export_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if market == "cn":
+            manifest["historical_evidence"] = {
+                "fundamentals_point_in_time_verified": False,
+                "complete_universe_verified": False,
+                "metadata_version_time": "observed_at",
+            }
 
         with open(output_dir / "manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)

@@ -5,9 +5,7 @@ from datetime import date
 from pathlib import Path
 
 from simtradedata.web.coverage import inspect_coverage, quarter_dates
-from simtradedata.web.cache_state import file_signature, financial_signature
 from simtradedata.web.completeness import calendar_covers, daily_database_pending
-import duckdb
 
 MODES = {"auto", "incremental", "refresh", "reparse", "repair"}
 DATASETS = {"daily", "fundamentals", "pcf", "calendar"}
@@ -86,27 +84,8 @@ def build_plan(data_dir: Path, body):
                 raise ValueError(f"缺少 {len(missing)} 个季度缓存，请先下载或缩小范围")
         note = "按季度下载全市场财务包。增量补缺失季度并刷新最近四个季度；强制刷新下载范围内所有季度；重新解析只使用缓存。"
         if request["mode"] == "auto":
-            receipts = {}
-            completed = set()
-            if (data_dir / "cn.duckdb").exists():
-                with duckdb.connect(str(data_dir / "cn.duckdb"), read_only=True) as conn:
-                    if "fundamentals_progress" in {row[0] for row in conn.execute("SHOW TABLES").fetchall()}:
-                        rows = conn.execute("SELECT year, quarter, file_hash, stock_count FROM fundamentals_progress WHERE stock_count>0").fetchall()
-                        counts = {str(day): count for day, count in conn.execute("SELECT date, COUNT(*) FROM fundamentals GROUP BY date").fetchall()}
-                        completed = {(year, quarter) for year, quarter, _, count in rows if counts.get(f"{year}-{quarter * 3:02d}-{[31,30,30,31][quarter-1]}", 0) >= count}
-                        receipts = {(year, quarter): hash_value for year, quarter, hash_value, _ in rows}
-            mapping = financial_signature()
-            pending = []
-            for day in units:
-                file = data_dir / "mootdx_financial" / f"gpcw{day.replace('-', '')}.zip"
-                quarter = (int(day[:4]), int(day[5:7]) // 3)
-                signature = "local:" + file_signature(file) + mapping if file.exists() else None
-                recorded = receipts.get(quarter) or ""
-                valid = recorded == signature if signature else recorded.startswith("local:") and recorded.endswith(mapping)
-                if not valid or quarter not in completed:
-                    pending.append(day)
-            done = not pending
-            units = pending
+            units = [row["date"] for row in item["quarter_imports"] if row["status"] != "current"]
+            done = not units
     else:
         days = coverage["calendar_dates"]
         needs_calendar = not calendar_covers(data_dir, request["start_date"], request["end_date"])
@@ -125,14 +104,51 @@ def build_plan(data_dir: Path, body):
     update_summary = {"quality_issues": item.get("invalid_records", 0), "pending_units": len(units) if dataset != "pcf" or not needs_calendar else None,
                       "reuse_units": reuse_units, "download_units": None if request["mode"] == "repair" else len(units) - reuse_units,
                       "unit_label": "个证券" if request["mode"] == "repair" else "季度" if dataset == "fundamentals" else "份清单" if dataset == "pcf" else "历史包"}
+    if dataset == "fundamentals" and request["mode"] == "auto":
+        checks = sum(row["revision_check_due"] for row in item["quarter_imports"] if row["date"] in units)
+        update_summary["source_checks"] = checks
+        update_summary["reuse_units"] = sum(row["cached"] and not row["revision_check_due"] for row in item["quarter_imports"] if row["date"] in units)
+        update_summary["download_units"] = len(units) - update_summary["reuse_units"]
     if dataset == "daily":
         update_summary["not_applicable_records"] = item.get("not_applicable_records", 0)
     scope = "仅写入所选类别；保留其他数据和日期。"
     from simtradedata.web.daily_categories import is_exchange_etf
     if dataset == "daily" and request["mode"] in {"auto", "incremental", "refresh"} and (not request["symbols"] or any(is_exchange_etf(symbol) for symbol in request["symbols"])):
         scope = "行情按所选范围更新，同时刷新ETF净值、历史份额及标的/汇率补充资料；保留已有有效历史。"
-    return {"update_summary": update_summary, "request": request, "units": units, "unit_count": len(units), "existing_records": item["records"],
+    result = {"update_summary": update_summary, "request": request, "units": units, "unit_count": len(units), "existing_records": item["records"],
             "work_pending": not done, "status": "up_to_date" if done else "ready",
             "cached_files": local_files, "needs_calendar": dataset == "pcf" and needs_calendar,
             "missing_dates": len(item["missing_dates"]), "note": note,
             "scope": scope, "before": coverage}
+    if dataset == "daily" and request["mode"] == "auto":
+        include_backtest_financials(data_dir, result, request)
+    return result
+
+
+def include_backtest_financials(data_dir, plan, request):
+    """The primary stock update includes financials without another UI action."""
+    from simtradedata.web.daily_categories import STOCK_SYMBOL_PATTERN
+    import duckdb
+
+    plan["daily_work_pending"] = plan["work_pending"]
+    if request["symbols"] and not any(re.fullmatch(STOCK_SYMBOL_PATTERN, symbol) for symbol in request["symbols"]):
+        return
+    start = min(request["start_date"], "2015-01-01")
+    database = data_dir / "cn.duckdb"
+    if database.exists():
+        with duckdb.connect(str(database), read_only=True) as conn:
+            if "fundamentals" in {row[0] for row in conn.execute("SHOW TABLES").fetchall()}:
+                first = conn.execute("SELECT MIN(date) FROM fundamentals").fetchone()[0]
+                if first:
+                    start = min(start, str(first))
+    if not quarter_dates(start, request["end_date"]):
+        return
+    financial = build_plan(data_dir, {"dataset": "fundamentals", "mode": "auto", "start_date": start,
+                                      "end_date": request["end_date"], "symbols": []})
+    financial.pop("before", None)
+    plan["financial_plan"] = financial
+    summary = plan.setdefault("update_summary", {})
+    summary["financial_quarters"] = financial["unit_count"]
+    summary["financial_source_checks"] = financial["update_summary"].get("source_checks", 0)
+    plan["work_pending"] = plan["work_pending"] or financial["work_pending"]
+    plan["status"] = "ready" if plan["work_pending"] else "up_to_date"

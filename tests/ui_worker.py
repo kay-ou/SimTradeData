@@ -4,9 +4,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import numpy as np
 
 from tests.ui_server import etfs
 from simtradedata.fetchers.mootdx_fetcher import MootdxFetcher
+from simtradedata.fetchers.mootdx_affair_fetcher import MootdxAffairFetcher
 from simtradedata.web import etf_catalogue, operations, etf_listing
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 from simtradedata import etf_research as research
@@ -34,6 +36,24 @@ def calendar(data_dir, plan):
 
 MootdxFetcher.fetch_daily_bars = bars
 operations.update_calendar = calendar
+
+
+def financial_source(fetcher, filename, total_hint=None, timings=None):
+    (fetcher._download_dir / filename).write_bytes(b'revised UI financial fixture')
+    return pd.DataFrame({'code': ['600000'], 'end_date': pd.to_datetime(['2026-09-30']),
+                         'total_assets': [200.]})
+
+
+def financial_cache(fetcher, filename):
+    frame = pd.DataFrame(np.zeros((1, 659)), index=['600000'])
+    frame.iloc[0, 0] = 260930
+    frame.iloc[0, 40] = 200.
+    return frame
+
+
+MootdxAffairFetcher.list_available_reports = lambda self: []
+MootdxAffairFetcher.parse_local = financial_cache
+operations.fetch_financial_with_progress = financial_source
 
 
 def fixture_dataset(client, key, cutoff, **columns):

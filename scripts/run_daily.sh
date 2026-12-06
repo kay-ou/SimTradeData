@@ -64,8 +64,8 @@ if ! [[ "$RETRY_INTERVAL_SECONDS" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if [[ "$INTEGRITY_STRICT" != "0" && "$INTEGRITY_STRICT" != "1" ]]; then
-  echo "ERROR: INTEGRITY_STRICT must be 0 or 1"
+if [[ "$INTEGRITY_STRICT" != "1" ]]; then
+  echo "ERROR: INTEGRITY_STRICT must be 1; publication validation cannot be disabled"
   exit 1
 fi
 
@@ -117,10 +117,6 @@ run_download() {
 }
 
 run_pre_release_integrity() {
-  if [[ "$INTEGRITY_STRICT" != "1" ]]; then
-    return 0
-  fi
-
   PRE_RELEASE_INTEGRITY_REPORT="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_${MARKET}_pre_release_integrity.json"
   log "--- Running pre-release integrity gate ---"
   if "$PYTHON" scripts/check_integrity.py \

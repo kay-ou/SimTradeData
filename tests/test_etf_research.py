@@ -1,11 +1,37 @@
 import json
 from types import SimpleNamespace
+from urllib.parse import parse_qs
 
 import pandas as pd
 import pytest
 
 from simtradedata import etf_research as research
 from simtradedata.writers.duckdb_writer import DuckDBWriter
+
+
+def test_nasdaq_history_uses_official_datetime_request_format(tmp_path, monkeypatch):
+    calls = []
+
+    def fetch(url, name, post=None, referer=None):
+        calls.append((url, post, referer))
+        if 'nasdaqomx.com' in url:
+            params = parse_qs(post)
+            assert params['id'] == ['XNDX']
+            assert params['startDate'] == ['2010-01-01T00:00:00.000']
+            assert params['endDate'] == ['2026-12-04T00:00:00.000']
+            assert referer.endswith('/Index/History/XNDX')
+            if url.endswith('/HistoryData'):
+                assert params['timeOfDay'] == ['EOD']
+        path = tmp_path / name
+        path.write_text('{}')
+        return path
+
+    frame = pd.DataFrame({'date': [pd.Timestamp('2026-12-04')], 'close': [32908.97]})
+    monkeypatch.setattr(research.parsers, 'nasdaq_total_return', lambda chart, history, cutoff: frame)
+    monkeypatch.setattr(research.parsers, 'yahoo_frame', lambda *args: (frame, {'symbol': '^NDX'}))
+    result = research._index(SimpleNamespace(fetch=fetch), 'nasdaq100', pd.Timestamp('2026-12-04'))
+    assert [item[0] for item in result] == ['indexes/nasdaq100_total_return', 'indexes/nasdaq100_price']
+    assert len(calls) == 3
 
 
 def fake_sources(monkeypatch, value=1.0):
@@ -51,6 +77,54 @@ def fake_sources(monkeypatch, value=1.0):
         ],
     )
     return calls
+
+
+def test_csi300_reuses_complete_local_benchmark_and_invalidates_revised_cache(tmp_path):
+    date = pd.Timestamp('2026-12-04')
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("INSERT INTO benchmark(date,open,high,low,close,volume,money) VALUES ('2026-12-04',100,101,99,100,1000,100000)")
+        writer.conn.execute("CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)")
+        writer.conn.execute("INSERT INTO exchange_calendar VALUES ('2026-12-04',true)")
+    client = research.SourceClient(tmp_path / 'etf_research', 'test')
+    client.fetch = lambda *args, **kwargs: pytest.fail('complete local benchmark must avoid remote query')
+    key, frame, identity, _ = research._csi300(client, date)[0]
+    assert key == 'indexes/csi300' and identity['code'] == '000300'
+    assert frame.close.tolist() == [100.]
+    assert frame.available_at.iloc[0] == pd.Timestamp('2026-12-04 07:00', tz='UTC')
+    receipt = {'local_input_sha256': client.local_input_sha256, 'checked_end': '2026-12-04'}
+    assert research._local_input_matches(tmp_path, 'csi300', receipt)
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("UPDATE benchmark SET close=100.5")
+    assert not research._local_input_matches(tmp_path, 'csi300', receipt)
+
+
+@pytest.mark.parametrize('local_day,default_index', [('2026-12-03','000300.SS'), ('2026-12-04','000905.SS')])
+def test_csi300_does_not_reuse_stale_or_different_local_index(tmp_path, monkeypatch, local_day, default_index):
+    from simtradedata.config.field_mappings import BENCHMARK_CONFIG
+    monkeypatch.setitem(BENCHMARK_CONFIG, 'default_index', default_index)
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("INSERT INTO benchmark(date,open,high,low,close,volume,money) VALUES (?,100,101,99,100,1000,100000)", [local_day])
+        writer.conn.execute("CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)")
+        writer.conn.execute("INSERT INTO exchange_calendar VALUES ('2026-12-03',true),('2026-12-04',true)")
+    source = tmp_path / 'csi300.json'
+    source.write_text(json.dumps({'data': {'code':'000300','name':'沪深300','klines':['2026-12-04,200,200,201,199,1000,200000']}}))
+    client = research.SourceClient(tmp_path / 'etf_research', 'test')
+    calls = []
+    client.fetch = lambda *args, **kwargs: calls.append(args) or source
+    frame = research._csi300(client, pd.Timestamp('2026-12-04'))[0][1]
+    assert len(calls) == 1 and frame.close.tolist() == [200.]
+
+
+@pytest.mark.parametrize('field,value', [('high',99),('money',float('inf'))])
+def test_csi300_local_reuse_rejects_invalid_benchmark_records(tmp_path, field, value):
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("INSERT INTO benchmark(date,open,high,low,close,volume,money) VALUES ('2026-12-04',100,101,99,100,1000,100000)")
+        writer.conn.execute(f'UPDATE benchmark SET {field}=?', [value])
+        writer.conn.execute("CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)")
+        writer.conn.execute("INSERT INTO exchange_calendar VALUES ('2026-12-04',true)")
+    client = research.SourceClient(tmp_path / 'etf_research', 'test')
+    with pytest.raises(ValueError, match='本地沪深300'):
+        research._csi300(client, pd.Timestamp('2026-12-04'))
 
 
 @pytest.mark.parametrize("failure", ["parquet", "receipt", "publication"])
@@ -176,6 +250,84 @@ def test_existing_etf_universe_excludes_stocks_and_uses_core_when_uninitialized(
     assert research.local_etfs(tmp_path) == ["159919.SZ", "513100.SS"]
 
 
+def test_default_universe_excludes_verified_delisted_etfs_but_retains_history(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.conn.execute("INSERT INTO stocks(symbol,date,close) VALUES ('159522.SZ','2024-08-19',1), ('513100.SS','2026-11-20',1)")
+        writer.conn.execute("INSERT INTO stock_metadata(symbol,de_listed_date) VALUES ('159522.SZ','2024-08-28')")
+    assert research.local_etfs(tmp_path) == ["513100.SS"]
+    assert research.local_etfs(tmp_path, ["159522.SZ"]) == ["159522.SZ"]
+    assert research.local_etfs(tmp_path, cutoff=pd.Timestamp("2024-08-20")) == ["159522.SZ", "513100.SS"]
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        assert writer.conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='159522.SZ'").fetchone()[0] == 1
+        writer.conn.execute("DELETE FROM stocks WHERE symbol='513100.SS'")
+    assert research.local_etfs(tmp_path) == []
+
+
+def test_money_market_fund_saves_and_exports_yields_instead_of_nav(tmp_path, monkeypatch):
+    fund = research._fund
+    fake_sources(monkeypatch)
+    monkeypatch.setattr(research, "_fund", fund)
+    date = pd.Timestamp("2026-11-20")
+    stamp = int(date.tz_localize("Asia/Shanghai").timestamp() * 1000)
+    source = tmp_path / "fund.js"
+    source.write_text('var fS_code="159001"; var fS_name="货币ETF"; var ishb=true; '
+                      'var Data_millionCopiesIncome=' + json.dumps([[stamp, 0.25]]) + '; '
+                      'var Data_sevenDaysYearIncome=' + json.dumps([[stamp, 0.95]]) + ';')
+    monkeypatch.setattr(research.SourceClient, "fetch", lambda *args, **kwargs: source)
+    monkeypatch.setattr(research.parsers, "profile_fields", lambda *args: {"基金代码": "159001"})
+    monkeypatch.setattr(research.parsers, "share_history", lambda *args: pd.DataFrame({"date": [date]}))
+    monkeypatch.setattr(research, "_reports", lambda *args: pd.DataFrame({"publication_date": [date], "notice_id": ["one"]}))
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.write_market_data("159001.SZ", pd.DataFrame({"open": [100.], "close": [100.], "high": [100.],
+                                  "low": [100.], "volume": [1000.], "money": [100000.]}, index=[date]))
+    result = research.update(tmp_path, ["159001.SZ"], end="2026-11-20")
+    assert not result["failed_units"]
+    manifest = research._manifest(tmp_path / "etf_research")
+    assert "nav/159001.SZ" not in manifest["datasets"]
+    record = manifest["datasets"]["money_market/159001.SZ"]
+    assert record["identity"]["fund_type"] == "money_market"
+    research.export(tmp_path, tmp_path / "export")
+    frame = pd.read_parquet(tmp_path / "export/etf_research/money_market/159001.SZ.parquet")
+    assert frame.income_per_10000.iloc[0] == 0.25
+    assert "unit_nav" not in frame and not frame.signal_eligible.any()
+
+
+def test_source_unavailable_is_classified_without_marking_refresh_complete(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    def missing(*args):
+        raise research.parsers.SourceUnavailable("来源无行情记录")
+    monkeypatch.setattr(research, "_fund", missing)
+    result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    assert result["failed_units"][0]["category"] == "source_unavailable"
+    assert result["failed_units"][0]["status"] == "failed"
+    assert research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
+
+
+def test_browser_http_failure_is_reported_as_transport_error(tmp_path, monkeypatch):
+    fake_sources(monkeypatch)
+    def failed(*args):
+        raise research.browser_requests.exceptions.HTTPError("provider refused request")
+    monkeypatch.setattr(research, "_fund", failed)
+    result = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
+    assert result["failed_units"][0]["category"] == "transport_error"
+    assert "provider refused request" in result["failed_units"][0]["detail"]
+
+
+def test_cli_distinguishes_partial_data_from_failed_refresh(tmp_path, monkeypatch, capsys):
+    from scripts import download_etf_research
+    monkeypatch.setattr(download_etf_research, "update", lambda *args: {
+        "written": 10, "skipped": 0, "failed_units": [
+            {"unit": "158000.SZ", "status": "partial", "category": "source_empty", "detail": "没有公告"},
+            {"unit": "159917.SZ", "status": "failed", "category": "source_unavailable", "detail": "页面不存在"},
+        ]})
+    assert download_etf_research.main(["--data-dir", str(tmp_path), "--symbols", "158000.SZ,159917.SZ"]) == 1
+    output = capsys.readouterr().out
+    assert "失败 1 个，资料不完整 1 个" in output
+    assert "资料不完整，已保存可用数据" in output
+    assert "source_unavailable" in output
+
+
 @pytest.mark.parametrize(
     "current,expected",
     [
@@ -285,6 +437,9 @@ def test_partial_source_preserves_available_data_and_reports_missing_components(
     assert result["failed_units"][0]["unit"] == "513100.SS"
     manifest = research._manifest(tmp_path / "etf_research")
     assert manifest["units"]["513100.SS"]["status"] == "partial"
+    assert result["failed_units"][0]["status"] == "partial"
+    assert result["failed_units"][0]["category"] == "source_empty"
+    assert manifest["units"]["513100.SS"]["category"] == "source_empty"
     assert "nav/513100.SS" in manifest["datasets"]
     assert "reports/513100.SS" not in manifest["datasets"]
     assert research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
@@ -336,6 +491,23 @@ def test_eastmoney_market_uses_the_working_browser_compatible_transport(monkeypa
     result = research._response("https://push2his.eastmoney.com/api/qt/stock/kline/get", None, {"User-Agent": "Mozilla/5.0"})
     assert result.content == b"{}"
     assert calls[0]["impersonate"] == "chrome"
+
+
+def test_fund_source_connection_failure_uses_browser_fallback_without_hiding_http_errors(monkeypatch):
+    monkeypatch.setattr(research.requests, 'request', lambda *args, **kwargs: (_ for _ in ()).throw(research.requests.ConnectionError('closed')))
+    calls = []
+    def browser(method, url, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(status_code=200, content=b'fund data', raise_for_status=lambda: None)
+    monkeypatch.setattr(research.browser_requests, 'request', browser)
+    assert research._response('https://fund.eastmoney.com/pingzhongdata/511680.js', None, {'User-Agent':'Mozilla/5.0'}).content == b'fund data'
+    assert calls[0]['impersonate'] == 'chrome' and 'User-Agent' not in calls[0]['headers']
+    response = research.requests.Response()
+    response.status_code = 403
+    monkeypatch.setattr(research.requests, 'request', lambda *args, **kwargs: response)
+    monkeypatch.setattr(research.browser_requests, 'request', lambda *args, **kwargs: pytest.fail('HTTP refusal must not be treated as a closed connection'))
+    with pytest.raises(research.requests.HTTPError):
+        research._response('https://fund.eastmoney.com/pingzhongdata/511680.js', None, {})
 
 
 def test_export_includes_supplemental_data_and_rejects_corruption(

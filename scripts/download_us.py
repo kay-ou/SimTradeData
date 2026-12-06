@@ -388,15 +388,17 @@ def download_us_data(
         print("SimTradeData Download (US Stocks - yfinance)")
         print("=" * 70)
 
+        from simtradedata.update_validation import completed_session
         end_date = (
-            datetime.now().date()
+            datetime.strptime(completed_session('us'), '%Y-%m-%d').date()
             if END_DATE is None
             else datetime.strptime(END_DATE, "%Y-%m-%d").date()
         )
         use_start_date = start_date or START_DATE
-        end_date_str = end_date.strftime("%Y-%m-%d")
+        # yfinance's upper bound is exclusive; include the completed target day.
+        end_date_str = (end_date + timedelta(days=1)).strftime("%Y-%m-%d")
 
-        print(f"Date range: {use_start_date} ~ {end_date_str}")
+        print(f"Date range: {use_start_date} ~ {end_date.isoformat()}")
 
         # Convert symbol args to PTrade format if provided as raw tickers
         ptrade_symbols = None
@@ -417,7 +419,7 @@ def download_us_data(
             stock_list = downloader.get_stock_list()
             if not stock_list:
                 print("Error: No stocks found")
-                return
+                raise RuntimeError('美股证券池为空，更新未完成')
             print(f"Total stocks: {len(stock_list)}")
 
             # Pre-fetch stocks with existing fundamentals/valuation (batch, not per-symbol)
@@ -530,6 +532,16 @@ def download_us_data(
         finally:
             downloader.writer.close()
 
+        from simtradedata.update_validation import require_updates
+        scopes = [{'dataset':'daily'}, {'dataset':'benchmark'}]
+        if not skip_fundamentals:
+            scopes.extend([{'dataset':'fundamentals'}, {'dataset':'valuation'}])
+        if not skip_metadata:
+            scopes.append({'dataset':'metadata'})
+        scopes = [{**scope,'market':'us','start_date':use_start_date,'end_date':end_date.isoformat(),
+                   'symbols':stock_list} for scope in scopes]
+        require_updates(db_path.parent, scopes, [{'unit':symbol,'detail':'证券下载失败'}
+                        for symbol in sorted(set(downloader.failed_stocks))], db_path=db_path)
         # Summary
         print("\n" + "=" * 60)
         print("Download Complete!")

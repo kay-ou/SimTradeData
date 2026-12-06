@@ -199,7 +199,7 @@ def test_integrity_allows_halted_active_stock_to_be_stale(tmp_path):
     assert report["valuation"]["latest_count"] == 2
 
 
-def test_integrity_allows_stale_active_stock_without_halt_snapshot(tmp_path):
+def test_integrity_rejects_stale_active_stock_without_halt_snapshot(tmp_path):
     db_path = tmp_path / "cn.duckdb"
     create_db(db_path)
     conn = duckdb.connect(str(db_path))
@@ -213,9 +213,11 @@ def test_integrity_allows_stale_active_stock_without_halt_snapshot(tmp_path):
 
     report = check_integrity(str(db_path), target_date="2026-06-24")
 
-    assert report["status"] == "pass"
+    assert report["status"] == "fail"
     assert report["stocks"]["latest_count"] == 1
     assert report["stocks"]["stale"] == [{"symbol": "000001.SZ", "max_date": "2026-06-23"}]
+    for name in ("active_stocks_latest", "active_valuation_latest"):
+        assert next(check for check in report["checks"] if check["name"] == name)["status"] == "fail"
 
 
 def test_integrity_fails_when_active_stock_has_no_rows(tmp_path):

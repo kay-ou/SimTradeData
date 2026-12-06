@@ -11,6 +11,11 @@ def setup_download(monkeypatch, args, tdx_ok=True):
     calls = []
     monkeypatch.setattr(sys, "argv", ["download.py", *args])
     monkeypatch.setattr(download, "print_data_status", lambda: None)
+    def accept(data_dir, scopes, failures=(), **kwargs):
+        if failures:
+            raise download.UpdateValidationError('reported stage failure')
+        return {'status':'pass'}
+    monkeypatch.setattr(download, 'require_updates', accept)
     monkeypatch.setattr(download, "run_calendar_sync", lambda: True)
     monkeypatch.setattr(
         download, "run_tdx_download_and_import", lambda: calls.append("tdx") or tdx_ok
@@ -54,6 +59,23 @@ def test_explicit_mootdx_source_is_extras_only(monkeypatch):
     assert calls[0][1]["skip_ohlcv"] is True
 
 
+def test_acceptance_uses_requested_financial_cache(monkeypatch):
+    setup_download(monkeypatch, ['--source','mootdx','--download-dir','custom-financials'])
+    scopes = []
+    monkeypatch.setattr(download, 'require_updates', lambda root, requested, *args: scopes.extend(requested))
+    download.main()
+    financial = next(row for row in scopes if row['dataset'] == 'fundamentals')
+    assert financial['financial_dir'] == 'custom-financials'
+
+
+def test_etf_only_acceptance_does_not_require_unrelated_calendar_history(monkeypatch):
+    setup_download(monkeypatch, ['--source','etf'])
+    scopes = []
+    monkeypatch.setattr(download, 'require_updates', lambda root, requested, *args: scopes.extend(requested))
+    download.main()
+    assert [row['dataset'] for row in scopes] == ['etf_research']
+
+
 def test_local_tdx_source_does_not_trigger_network_package_download(monkeypatch):
     calls = setup_download(monkeypatch, ["--tdx-source", "snapshot.zip"])
     monkeypatch.setattr(
@@ -83,6 +105,15 @@ def test_etf_only_failure_is_reported(monkeypatch):
     with pytest.raises(SystemExit) as error:
         download.main()
     assert error.value.code == 1
+
+
+@pytest.mark.parametrize('phase',['run_mootdx_download','run_baostock_download','run_etf_research','run_calendar_sync'])
+def test_requested_enrichment_failure_is_not_a_successful_daily_update(monkeypatch, phase):
+    setup_download(monkeypatch, [])
+    monkeypatch.setattr(download,phase,lambda *args,**kwargs:False)
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code==1
 
 
 def test_etf_only_skip_conflict_is_rejected_before_download(monkeypatch):
@@ -149,13 +180,11 @@ def test_research_lock_contention_preserves_download_dispatch(tmp_path, monkeypa
     monkeypatch.setattr(download, "run_etf_research", real_runner)
     monkeypatch.setattr(download, "DEFAULT_DB_PATH", str(tmp_path / "cn.duckdb"))
     with ProcessLock(str(tmp_path / ".etf-research.lock")):
-        if source == "all":
+        with pytest.raises(SystemExit) as error:
             download.main()
+        assert error.value.code == 1
+        if source == "all":
             assert "degraded data sources: etf research" in capsys.readouterr().out
             assert calls[0] == "tdx"
             assert calls[1][0] == "mootdx"
             assert calls[2] == "baostock"
-        else:
-            with pytest.raises(SystemExit) as error:
-                download.main()
-            assert error.value.code == 1

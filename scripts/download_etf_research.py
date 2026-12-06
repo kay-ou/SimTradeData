@@ -6,6 +6,7 @@ from pathlib import Path
 
 from simtradedata.etf_research import date_range, parse_symbols, restore_dataset, update
 from simtradedata.utils.paths import DATA_PATH
+from simtradedata.update_validation import validate_updates
 
 
 def main(argv=None):
@@ -42,12 +43,15 @@ def main(argv=None):
     result = update(
         args.data_dir, symbols, args.start_date, args.end_date, args.refresh
     )
-    print(
-        f"写入 {result['written']} 条，跳过 {result['skipped']} 个已刷新单元，失败 {len(result['failed_units'])} 个"
-    )
+    partial = sum(unit.get("status") == "partial" for unit in result["failed_units"])
+    print(f"写入 {result['written']} 条，跳过 {result['skipped']} 个已刷新单元，"
+          f"失败 {len(result['failed_units']) - partial} 个，资料不完整 {partial} 个")
     for failure in result["failed_units"]:
-        print(f"  {failure['unit']}: {failure['detail']}")
-    return 1 if result["failed_units"] else 0
+        state = "资料不完整，已保存可用数据" if failure.get("status") == "partial" else "失败，保留此前数据"
+        print(f"  {failure['unit']} [{state}, {failure.get('category', 'unknown')}]: {failure['detail']}")
+    validation = validate_updates(args.data_dir, [{'dataset':'etf_research', 'start_date':args.start_date,
+                                  'end_date':args.end_date, 'symbols':symbols}], result['failed_units'])
+    return 1 if validation['status'] != 'pass' else 0
 
 
 if __name__ == "__main__":

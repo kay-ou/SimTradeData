@@ -320,6 +320,19 @@ class TdxDayImporter:
         if df.empty:
             return 0
 
+        bounds = self.writer.conn.execute('SELECT TRY_CAST(listed_date AS DATE),TRY_CAST(de_listed_date AS DATE) FROM stock_metadata WHERE symbol=?', [symbol]).fetchone()
+        if bounds:
+            dates = pd.to_datetime(df['date']).dt.date
+            eligible = pd.Series(True, index=df.index)
+            if bounds[0]:
+                eligible &= dates >= bounds[0]
+            if bounds[1]:
+                eligible &= dates < bounds[1]
+            self.stats['records_skipped'] += int((~eligible).sum())
+            df = df[eligible]
+            if df.empty:
+                return 0
+
         # Check existing data range for incremental import
         min_date, max_date = existing_range if existing_range is not None and not self.full_import else self.get_existing_date_range(symbol)
 
@@ -575,6 +588,12 @@ Data source:
     finally:
         importer.close()
 
+    from simtradedata.update_validation import require_updates, UpdateValidationError
+    try:
+        require_updates(Path(args.db).parent, [{'dataset':'daily', 'start_date':'1990-01-01',
+                        'source_path':str(source_path)}], db_path=args.db)
+    except UpdateValidationError:
+        return 1
     return 0
 
 

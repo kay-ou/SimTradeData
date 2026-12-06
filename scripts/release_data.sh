@@ -167,6 +167,7 @@ release_market() {
     echo "ERROR: Export did not produce manifest.json"
     return 1
   fi
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$market" --export-dir "$export_dir"
 
   local version
   version=$(run_cos_python -c "import json; print(json.load(open('$data_manifest'))['version'])")
@@ -358,6 +359,14 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
 }
 
 # ── Main ─────────────────────────────────────────────────────────────
+cd "$PROJECT_ROOT"
+if [[ "$MARKET" == "all" ]]; then
+  for validation_market in cn us; do
+    "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$validation_market"
+  done
+else
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$MARKET"
+fi
 if [ "$MARKET" = "all" ]; then
   release_market "cn"
   release_market "us"

@@ -48,6 +48,7 @@ def download_extras(days: int = 30, db_path: str = DEFAULT_DB_PATH):
     writer = DuckDBWriter(db_path=str(db_path))
     fetcher = EastMoneyFetcher()
     fetcher.login()
+    failures, empty_sources = [], set()
 
     try:
         # 1. LHB — batch fetch for entire date range
@@ -59,9 +60,11 @@ def download_extras(days: int = 30, db_path: str = DEFAULT_DB_PATH):
                 print(f"  {len(lhb_df)} records written")
             else:
                 print("  No LHB data")
+                empty_sources.add('lhb')
         except Exception as e:
             logger.error(f"LHB fetch failed: {e}")
             print(f"  Failed: {e}")
+            failures.append({'unit':'lhb','detail':str(e)})
 
         # 2. Get stock list from DB for per-stock APIs
         stock_symbols = writer.conn.execute(
@@ -82,9 +85,12 @@ def download_extras(days: int = 30, db_path: str = DEFAULT_DB_PATH):
                         mf_success += 1
                 except Exception as e:
                     logger.warning(f"Money flow failed for {symbol}: {e}")
+                    failures.append({'unit':f'money_flow/{symbol}','detail':str(e)})
                 finally:
                     pbar.update(1)
         print(f"  {mf_success}/{len(stock_list)} stocks with data")
+        if not mf_success:
+            empty_sources.add('money_flow')
 
         # 4. Margin trading — per stock
         print("\n[3/3] Fetching margin trading...")
@@ -98,14 +104,22 @@ def download_extras(days: int = 30, db_path: str = DEFAULT_DB_PATH):
                         margin_success += 1
                 except Exception as e:
                     logger.warning(f"Margin failed for {symbol}: {e}")
+                    failures.append({'unit':f'margin/{symbol}','detail':str(e)})
                 finally:
                     pbar.update(1)
         print(f"  {margin_success}/{len(stock_list)} stocks with data")
+        if not margin_success:
+            empty_sources.add('margin_trading')
 
     finally:
         writer.close()
         fetcher.logout()
 
+    from simtradedata.update_validation import require_updates
+    if not stock_list:
+        failures.append({'unit':'stock_pool','detail':'没有可更新的证券池'})
+    require_updates(Path(db_path).parent, [{'dataset':dataset,'start_date':start_date,'end_date':end_date,
+                    'source_empty':dataset in empty_sources} for dataset in ['lhb','money_flow','margin_trading']], failures, db_path=db_path)
     print("\n" + "=" * 60)
     print("Daily Extras Download Complete!")
     print("=" * 60)

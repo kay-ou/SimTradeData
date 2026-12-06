@@ -15,6 +15,20 @@ from scripts.import_tdx_day import (
 )
 
 
+@pytest.mark.parametrize('symbol',['000001.SZ','159919.SZ'])
+@pytest.mark.parametrize('full_import',[False,True])
+def test_import_does_not_restore_pre_listing_or_post_exit_records(tmp_path,symbol,full_import):
+    importer = import_tdx_day.TdxDayImporter(str(tmp_path/'cn.duckdb'),full_import=full_import)
+    try:
+        importer.writer.conn.execute("INSERT INTO stock_metadata(symbol,listed_date,de_listed_date) VALUES (?,'2026-12-01','2026-12-03')",[symbol])
+        frame = pd.DataFrame({'date':pd.to_datetime(['2026-11-30','2026-12-01','2026-12-02','2026-12-03']),
+                              'open':1.,'high':1.1,'low':.9,'close':1.,'volume':100,'money':100.})
+        assert importer.import_stock(symbol,frame)==2
+        assert [str(row[0]) for row in importer.writer.conn.execute('SELECT date FROM stocks ORDER BY date').fetchall()]==['2026-12-01','2026-12-02']
+    finally:
+        importer.writer.close()
+
+
 def _make_record(date_int, open_p, high, low, close, amount, volume):
     """Build a single TDX binary record for testing."""
     return struct.pack(RECORD_FORMAT, date_int, open_p, high, low, close, amount, volume, 0)

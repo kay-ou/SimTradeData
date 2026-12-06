@@ -27,6 +27,20 @@ class EtfNotTradingInRange(ValueError):
         super().__init__(f"{info['symbol']}：{info['detail']}")
 
 
+def _get(url, **kwargs):
+    try:
+        return requests.get(url, **kwargs)
+    except (requests.ConnectionError, requests.Timeout):
+        from simtradedata.etf_research import _browser_response, browser_requests
+        prepared = requests.Request('GET', url, params=kwargs.get('params')).prepare().url
+        try:
+            response = _browser_response(prepared, None, kwargs.get('headers', {}))
+            response.raise_for_status()
+            return response
+        except (ConnectionError, browser_requests.exceptions.RequestException) as error:
+            raise requests.ConnectionError(f'ETF公告备用请求失败：{error}') from error
+
+
 def listing_date(content):
     """Extract a stated listing date, never an announcement publication date."""
     text = re.sub(r'\s+', '', content)
@@ -41,23 +55,30 @@ def listing_date(content):
     return None
 
 
+def announcement_identifies_symbol(content, symbol):
+    text = re.sub(r'[^\S\n]+', '', content)
+    return re.search(r'(?:基金(?:主|交易)?代码|证券代码|交易代码)[：:]?\s*(?:为)?[“"\']?\s*'
+                     + re.escape(symbol[:6]) + r'(?!\d)', text) is not None
+
+
 def delisting_dates(content, symbol):
     """Only explicit termination dates and indefinite trading suspensions."""
     text = re.sub(r'\s+', '', content)
-    code = symbol[:6]
-    if not re.search(r'(?:基金(?:主|交易)?代码|证券代码|交易代码)[：:]?' + code + r'(?!\d)', text):
+    if not announcement_identifies_symbol(content, symbol):
         raise ValueError('ETF delisting announcement does not identify the requested security')
     if re.search(r'(?:拟|计划|预计|可能|申请|申请获准)终止上市', text):
         return None
     pattern = r'(20\d{2})[年/-](\d{1,2})[月/-](\d{1,2})日?'
     dates = {date(*map(int, match)).isoformat() for match in re.findall(
         r'终止上市(?:日期|日)[：:]?(?:为)?' + pattern, text)}
+    dates.update(date(*map(int, match)).isoformat() for match in re.findall(
+        r'(?:于|自)' + pattern + r'终止上市', text))
     if len(dates) != 1:
         return None
     out = dates.pop()
     halt = None
     matches = re.findall(
-        r'自' + pattern + r'(?:日起|起|开市起)停牌[^。；;]*?'
+        r'(?:自|于)' + pattern + r'(?:日起|起|开市起)停牌[^。；;]*?'
         r'(?:直至终止上市|至终止上市|不再复牌)', text)
     halts = {date(*map(int, match)).isoformat() for match in matches}
     if len(halts) > 1:
@@ -73,7 +94,7 @@ def delisting_dates(content, symbol):
 def fetch_etf_listing_info(symbol):
     code = symbol[:6]
     profile_url = f'https://fund.eastmoney.com/{code}.html'
-    response = requests.get(profile_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=(10, 20))
+    response = _get(profile_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=(10, 20))
     response.raise_for_status()
     response.encoding = 'utf-8'  # Fund pages declare UTF-8 but send no HTTP charset.
     parser = _Text()
@@ -85,7 +106,7 @@ def fetch_etf_listing_info(symbol):
     if state == '认购期':
         return {**base, 'state': 'pre_listing', 'listed_date': None, 'detail': '处于认购期，尚无上市交易行情'}
 
-    response = requests.get('https://api.fund.eastmoney.com/f10/JJGG',
+    response = _get('https://api.fund.eastmoney.com/f10/JJGG',
                             params={'fundcode': code, 'pageIndex': 1, 'pageSize': 20, 'type': 0},
                             headers={'Referer': 'https://fundf10.eastmoney.com/'}, timeout=(10, 20))
     response.raise_for_status()
@@ -107,7 +128,7 @@ def fetch_etf_listing_info(symbol):
             continue
         if not terminal and '上市交易的公告' not in heading and not heading.endswith('上市交易公告书'):
             continue
-        response = requests.get('https://np-cnotice-fund.eastmoney.com/api/content/ann',
+        response = _get('https://np-cnotice-fund.eastmoney.com/api/content/ann',
                                 params={'client_source': 'web_fund', 'show_all': 1, 'art_code': notice['ID']},
                                 headers={'Referer': 'https://fund.eastmoney.com/'}, timeout=(10, 20))
         response.raise_for_status()
@@ -115,7 +136,7 @@ def fetch_etf_listing_info(symbol):
         if data.get('success') != 1 or not isinstance(data.get('data'), dict):
             raise ValueError('ETF上市公告正文不可用')
         content = data['data'].get('notice_content', '')
-        if code not in re.sub(r'\s+', '', content):
+        if not announcement_identifies_symbol(content, symbol):
             raise ValueError('ETF上市公告正文未匹配证券代码')
         if terminal:
             dates = delisting_dates(content, symbol)
@@ -132,7 +153,7 @@ def fetch_etf_listing_info(symbol):
                     'source_url': f"https://fund.eastmoney.com/gonggao/{code},{notice['ID']}.html",
                     'detail': f'公告明确上市日为 {listed}'}
     basic_url = f'https://fundf10.eastmoney.com/jbgk_{code}.html'
-    response = requests.get(basic_url, headers={'User-Agent':'Mozilla/5.0'}, timeout=(10,20))
+    response = _get(basic_url, headers={'User-Agent':'Mozilla/5.0'}, timeout=(10,20))
     response.raise_for_status()
     response.encoding = 'utf-8'
     parser = _Text()
@@ -162,7 +183,7 @@ def store_delisting(writer, info):
     existing = writer.conn.execute('SELECT de_listed_date FROM stock_metadata WHERE symbol=?', [info['symbol']]).fetchone()
     if existing and existing[0] and existing[0] != out.isoformat():
         raise ValueError('ETF delisting date conflicts with stored metadata')
-    latest = writer.conn.execute('SELECT MAX(date) FROM stocks WHERE symbol=? AND close>0', [info['symbol']]).fetchone()[0]
+    latest = writer.conn.execute('SELECT MAX(date) FROM stocks WHERE symbol=? AND close>0 AND (volume IS NULL OR money IS NULL OR volume>0 OR money>0)', [info['symbol']]).fetchone()[0]
     if latest and latest >= out:
         raise ValueError('ETF delisting date conflicts with stored market bars')
     if halt and latest and latest >= halt:

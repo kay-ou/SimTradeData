@@ -210,6 +210,11 @@ class JobManager:
                     from simtradedata.web.exports import cleanup_export
                     cleanup_export(self.data_dir, job['request']['market'])
                 job["status"] = "cancelled" if job["status"] == "cancelling" else ("completed" if code == 0 else "failed")
+                if job['status'] == 'completed' and job['request']['dataset'] != 'export':
+                    validation = job.get('result', {}).get('validation', {})
+                    if validation.get('status') != 'pass':
+                        job['status'] = 'failed'
+                        job['logs'].append('后台任务未提供通过的更新验收报告')
                 job.update(ended_at=now(), exit_code=code)
                 try:
                     request = job["request"]

@@ -92,6 +92,12 @@ def main() -> int:
             return 1
 
         print("Benchmark history backfill complete.")
+        from simtradedata.update_validation import require_updates, UpdateValidationError
+        try:
+            require_updates(Path(args.db).parent, [{'dataset':'benchmark','start_date':min_date,
+                            'end_date':max_date,'source_path':str(zip_path)}], db_path=args.db)
+        except UpdateValidationError:
+            return 1
         return 0
 
 

@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 from simtradedata.writers.duckdb_writer import DEFAULT_DB_PATH, DuckDBWriter
+from simtradedata.update_validation import require_updates, UpdateValidationError
 
 # Add scripts directory to path for importing sibling scripts
 _scripts_dir = str(Path(__file__).parent)
@@ -234,14 +235,14 @@ def run_mootdx_download(
 
     try:
         from download_mootdx import download_all_data as mootdx_download
-        mootdx_download(
+        result = mootdx_download(
             skip_fundamentals=skip_fundamentals,
             download_dir=download_dir,
             refresh_fundamentals=refresh_fundamentals,
             skip_ohlcv=skip_ohlcv,
             skip_bonus_fix=skip_bonus_fix,
         )
-        return True
+        return isinstance(result, dict) and not result.get('failed_units')
     except Exception as e:
         print(f"Error in Mootdx download: {e}")
         return False
@@ -284,7 +285,8 @@ def run_etf_research(args):
     try:
         result = update(Path(DEFAULT_DB_PATH).parent, symbols, args.etf_start_date, args.etf_end_date, args.refresh_etf_research)
         for failure in result["failed_units"]:
-            print(f"ETF supplement: {failure['unit']}: {failure['detail']}")
+            state = "资料不完整，已保存可用数据" if failure.get("status") == "partial" else "更新失败，保留此前数据"
+            print(f"ETF supplement [{state}, {failure.get('category', 'unknown')}]: {failure['unit']}: {failure['detail']}")
         return not result["failed_units"]
     except Exception as error:
         print(f"Error in ETF supplementary update: {error}")
@@ -438,9 +440,7 @@ Examples:
             else:
                 degraded.append("etf research")
 
-    # Only a failed primary source is fatal. When TDX supplied OHLCV, the
-    # Mootdx extras and BaoStock enrichments are degraded-but-publishable:
-    # losing the valuation/calendar refresh must not block the daily release.
+    # Every requested phase must report success before final acceptance.
     if tdx_enabled:
         if tdx_failed:
             success = False
@@ -464,10 +464,34 @@ Examples:
         print(
             "\nWARNING: degraded data sources: "
             + ", ".join(degraded)
-            + "; continuing to release gates (integrity decides publishability)."
+            + "; update is incomplete."
         )
-
+    scopes = []
+    if tdx_enabled:
+        scopes.append({'dataset':'daily','start_date':'1990-01-01',
+                       'source_path':args.tdx_source or 'data/downloads/hsjday.zip', 'require_fresh':not bool(args.tdx_source)})
+    if args.source in {'all','baostock'}:
+        scopes.append({'dataset':'valuation','start_date':'2015-01-01'})
+        scopes.extend([{'dataset':'stock_status'}, {'dataset':'index_constituents','start_date':'2015-01-01'}])
+        if args.source == 'all':
+            scopes.append({'dataset':'integrity'})
+        elif args.baostock_full:
+            scopes.append({'dataset':'daily','start_date':'2015-01-01'})
+    if args.source in {'all','mootdx'} and not args.skip_fundamentals:
+        scopes.append({'dataset':'fundamentals','start_date':'2015-01-01','financial_dir':args.download_dir})
+    if args.source in {'all','mootdx'}:
+        scopes.extend([{'dataset':'exrights','start_date':'2015-01-01'}, {'dataset':'benchmark','start_date':'2015-01-01'}])
+    if args.source in {'all','etf'} and not args.skip_etf_research:
+        scopes.append({'dataset':'etf_research','start_date':args.etf_start_date,
+                       'end_date':args.etf_end_date, 'symbols':parse_symbols(args.etf_symbols)})
+    if args.source in {'all','mootdx','baostock'}:
+        scopes.append({'dataset':'calendar','start_date':'2015-01-01'})
+    failures = [{'unit':name,'detail':'请求的数据源阶段未完成'} for name in degraded]
     if not success:
+        failures.append({'unit':'download','detail':'主要下载阶段失败'})
+    try:
+        require_updates(Path(DEFAULT_DB_PATH).parent, scopes, failures)
+    except UpdateValidationError:
         sys.exit(1)
 
 

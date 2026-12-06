@@ -88,6 +88,9 @@ def classify_exited_records(writer, symbol, remaining, basic):
     if info['code'] != convert_from_ptrade_code(symbol, 'baostock') or str(info['status']) != '0' or str(info['type']) not in {'1', '2'} or not info['outDate']:
         return []
     out = pd.Timestamp(info['outDate']).date()
+    latest = writer.conn.execute('SELECT MAX(date) FROM stocks WHERE symbol=? AND close>0', [symbol]).fetchone()[0]
+    if latest and latest >= out:
+        raise ValueError('Stock exit date conflicts with stored market bars')
     days = [day for day, row in remaining.items() if day >= out and all(pd.isna(row[field]) for field in FIELDS)]
     if not days:
         return []

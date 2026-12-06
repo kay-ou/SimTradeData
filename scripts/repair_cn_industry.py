@@ -20,6 +20,7 @@ import json
 import logging
 import re
 from datetime import date
+from pathlib import Path
 
 import duckdb
 import pandas as pd
@@ -193,16 +194,24 @@ def main() -> int:
             if failed:
                 for symbol, error in failed[:10]:
                     print(f"  failed: {symbol}: {error}")
-            if coverage < BLOCKS_COVERAGE_FLOOR:
+            below_target = coverage < BLOCKS_COVERAGE_FLOOR
+            if below_target:
                 logger.error(
                     "ZJHHY coverage %.1%% below target %.0f%%",
                     coverage * 100,
                     BLOCKS_COVERAGE_FLOOR * 100,
                 )
-                return 1
-            return 0
         finally:
             con.close()
+        from simtradedata.update_validation import require_updates, UpdateValidationError
+        failures = [{'unit':symbol,'detail':error} for symbol,error in failed]
+        if below_target:
+            failures.append({'unit':'industry_coverage','detail':'行业覆盖未达到目标'})
+        try:
+            require_updates(Path(args.db).parent, [{'dataset':'industry'}], failures, db_path=args.db)
+        except UpdateValidationError:
+            return 1
+        return 0
 
 
 if __name__ == "__main__":

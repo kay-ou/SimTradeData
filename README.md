@@ -49,6 +49,8 @@ uv run python scripts/export_parquet.py
 
 Exports default to `data/export/cn/`. See the [CLI guide](docs/CLI_GUIDE.md) for US stocks, individual sources and export options. Avoid concurrent UI and CLI writes to the same database.
 
+Update commands and web jobs require acceptance of their declared datasets, securities and date ranges. Unresolved failures return a nonzero exit code and save a JSON report under `data/validation_runs/`. Publication requires checks before export and again against the exported snapshot. Acceptance covers the stated scope and available evidence; it does not certify complete provider history.
+
 ## Coverage and documentation
 
 TDX supplies bulk daily history; Mootdx supports stock/ETF history queries, BaoStock supplies valuation/status/calendars, EastMoney supports selected fallback endpoints, and yfinance supplies US data. There are 223 mapped public financial fields; historical universes, publication-time semantics, L2 and some PCF data remain incomplete. Full PTrade equivalence is not guaranteed. Ordinary ETF price backtests do not require PCF.

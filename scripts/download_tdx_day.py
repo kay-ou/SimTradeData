@@ -306,6 +306,12 @@ Examples:
     finally:
         importer.close()
 
+    from simtradedata.update_validation import require_updates, UpdateValidationError
+    try:
+        require_updates(Path(args.db).parent, [{'dataset':'daily', 'start_date':'1990-01-01',
+                        'source_path':str(zip_path), 'require_fresh':not bool(args.file)}], db_path=args.db)
+    except UpdateValidationError:
+        return 1
     return 0
 
 

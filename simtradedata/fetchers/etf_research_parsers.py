@@ -37,6 +37,10 @@ class TableRows(HTMLParser):
             self.row = None
 
 
+class SourceUnavailable(ValueError):
+    """A source explicitly has no page or records for this instrument."""
+
+
 def js_value(text, name):
     match = re.search(r"\bvar\s+" + re.escape(name) + r"\s*=\s*", text)
     if match is None:
@@ -61,6 +65,8 @@ def clean_daily(frame, positive, cutoff):
 
 
 def nav_frame(text, code, cutoff):
+    if "页面未找到" in text:
+        raise SourceUnavailable("基金资料页面不存在")
     if js_value(text, "fS_code") != code:
         raise ValueError("基金代码不一致")
     raw = pd.DataFrame(js_value(text, "Data_netWorthTrend"))
@@ -99,6 +105,27 @@ def nav_frame(text, code, cutoff):
     return frame
 
 
+def money_market_frame(text, code, cutoff):
+    if js_value(text, "fS_code") != code or js_value(text, "ishb") is not True:
+        raise ValueError("货币基金代码或类型不一致")
+    frames = []
+    for variable, column in [("Data_millionCopiesIncome", "income_per_10000"),
+                             ("Data_sevenDaysYearIncome", "seven_day_annualized_pct")]:
+        frame = pd.DataFrame(js_value(text, variable), columns=["timestamp", column])
+        frame["date"] = (pd.to_datetime(frame.timestamp, unit="ms", utc=True)
+                         .dt.tz_convert("Asia/Shanghai").dt.tz_localize(None).dt.normalize())
+        frame[column] = pd.to_numeric(frame[column], errors="raise")
+        if not np.isfinite(frame[column]).all():
+            raise ValueError("货币基金收益缺失或非有限")
+        frames.append(clean_daily(frame[["date", column]], [], cutoff))
+    frame = frames[0].merge(frames[1], on="date", how="outer", validate="one_to_one")
+    frame = frame.sort_values("date").reset_index(drop=True)
+    frame["fund_code"] = code
+    frame["published_at"] = pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns, UTC]")
+    frame["signal_eligible"] = False
+    return frame
+
+
 def profile_fields(text):
     parser = TableRows()
     parser.feed(text)
@@ -113,8 +140,10 @@ def profile_fields(text):
 
 def market_frame(payload, code, cutoff):
     data = payload["data"]
-    if data is None or data["code"] != code:
-        raise ValueError("行情标识不一致或无数据")
+    if data is None:
+        raise SourceUnavailable("来源无行情记录")
+    if data["code"] != code:
+        raise ValueError("行情标识不一致")
     frame = pd.DataFrame(
         [row.split(",") for row in data["klines"]],
         columns=["date", "open", "close", "high", "low", "volume", "money"],
@@ -238,8 +267,10 @@ def share_history(text, reports, code, cutoff):
     ]
     if not parser.rows or parser.rows[0] != expected:
         raise ValueError("历史份额字段/单位改变")
+    notes = [row[0] for row in parser.rows[1:]
+             if len(row) == 1 and row[0].startswith(("说明：", "* 表示"))]
     frame = pd.DataFrame(
-        parser.rows[1:],
+        [row for row in parser.rows[1:] if not (len(row) == 1 and row[0] in notes)],
         columns=[
             "date",
             "subscriptions_100m",
@@ -249,6 +280,9 @@ def share_history(text, reports, code, cutoff):
             "asset_change_pct",
         ],
     )
+    frame["source_aggregate"] = frame.iloc[:, 1:5].apply(
+        lambda column: column.str.contains("*", regex=False, na=False)
+    ).any(axis=1)
     frame["date"] = pd.to_datetime(frame["date"]).dt.normalize()
     if frame.date.isna().any():
         raise ValueError("日期为空或无效")
@@ -285,9 +319,11 @@ def share_history(text, reports, code, cutoff):
         validate="one_to_one",
     )
     frame["fund_code"] = code
-    frame["precision_note"] = "源表单位亿份/亿元；---保留为缺失，不假设申赎为零"
+    frame["precision_note"] = "源表单位亿份/亿元；---保留为缺失，不假设申赎为零" + (
+        "；" + "；".join(notes) if notes else ""
+    )
     frame["signal_eligible"] = (
-        frame.available_at.notna() & frame.total_shares_100m.gt(0)
+        frame.available_at.notna() & frame.total_shares_100m.gt(0) & ~frame.source_aggregate
     )
     return frame
 

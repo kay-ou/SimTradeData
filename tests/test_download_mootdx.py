@@ -221,6 +221,12 @@ def test_skip_ohlcv_empty_stock_list_still_runs_remaining_phase(monkeypatch, tmp
         def execute(self, *_args, **_kwargs):
             return FakeResult()
 
+        def register(self, *_args):
+            pass
+
+        def unregister(self, *_args):
+            pass
+
     class FakeWriter:
         def __init__(self):
             self.conn = FakeConn()
@@ -442,3 +448,30 @@ def test_cli_rejects_invalid_intents_before_opening_database(monkeypatch, args):
     with pytest.raises(SystemExit) as error:
         download_mootdx.main(args)
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize('skip_ohlcv', [False, True])
+@pytest.mark.parametrize('invalid_bar', [False, True])
+def test_cli_cannot_accept_xdxr_success_when_requested_ohlcv_is_missing_or_invalid(monkeypatch, tmp_path, skip_ohlcv, invalid_bar):
+    import argparse
+    from types import SimpleNamespace
+    from simtradedata import update_validation
+
+    database = tmp_path / 'cn.duckdb'
+    with DuckDBWriter(str(database)) as writer:
+        writer.conn.execute('CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)')
+        writer.conn.execute("INSERT INTO exchange_calendar VALUES ('2026-12-04',true)")
+        writer.conn.execute("INSERT INTO stock_metadata(symbol,listed_date) VALUES ('600000.SS','2026-12-01')")
+        writer.conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) VALUES ('600000.SS','2026-12-03',1,1.1,.9,1,100,100)")
+        if invalid_bar:
+            writer.conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) VALUES ('600000.SS','2026-12-04',1,.5,.9,1,100,100)")
+        writer.conn.execute("INSERT INTO benchmark(date,open,high,low,close,volume,money) VALUES ('2026-12-04',1,1.1,.9,1,100,100)")
+        writer.conn.execute("INSERT INTO exrights(symbol,date,bonus_ps) VALUES ('600000.SS','2026-12-04',1)")
+    # Exercise both request modes; the current CLI defaults to skipping OHLCV.
+    args = SimpleNamespace(db_path=str(database),start_date='2026-12-04',end_date='2026-12-04',
+        download_dir=None,skip_fundamentals=True,fundamentals_only=False,reparse_fundamentals=False,
+        refresh_fundamentals=False,skip_ohlcv=skip_ohlcv,skip_bonus_fix=True)
+    monkeypatch.setattr(argparse.ArgumentParser,'parse_args',lambda self,argv:args)
+    monkeypatch.setattr(download_mootdx,'download_all_data',lambda **kwargs:{'failed_units':[]})
+    monkeypatch.setattr(update_validation,'completed_session',lambda market:'2026-12-04')
+    assert download_mootdx.main([]) == (0 if skip_ohlcv else 1)

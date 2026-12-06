@@ -5,7 +5,7 @@ release path.
 
 ## Principles
 
-- Daily jobs keep data fresh, complete, and publishable.
+- Daily jobs publish only when requested updates and mandatory acceptance checks pass.
 - Heavy quality repair jobs run separately from daily publishing.
 - BaoStock-heavy jobs must not run in the default daily path.
 - Every automated task must be listed in `ops/data-quality-tasks.yaml`.
@@ -43,6 +43,13 @@ INTEGRITY_STRICT=1
 
 For COS publishing, use `PUBLISH_TARGETS=cos` and provide the bucket, region,
 key prefix, and credentials.
+
+`INTEGRITY_STRICT` must be `1`; disabling validation is rejected before work
+starts. Update errors may preserve useful local records, but unresolved errors
+still fail the job and prevent publication. Each update acceptance report is
+saved under `data/validation_runs/` with requested and effective scopes and
+unresolved units. Cached financial reparse validates local evidence only;
+it does not confirm upstream freshness or complete provider history.
 
 GitHub Releases and COS use the same exported Parquet snapshot but have different
 distribution roles:
@@ -237,11 +244,26 @@ MARKET=cn PUBLISH_TARGETS=local DOWNLOAD_ATTEMPTS=3 INTEGRITY_STRICT=1 bash scri
 
 Before publishing, the job must pass:
 
+- Acceptance of every requested update phase, including declared supplements.
 - DuckDB latest date exists.
 - Active stock universe is not empty.
 - Active stock market-data coverage is 100%.
 - Active stock valuation coverage is 100%.
 - Manifest version matches the DuckDB latest date.
+
+Direct `scripts/release_data.sh` calls also run mandatory preflight checks for
+all requested markets before any export. CN preflight checks daily history
+from 2015 and, when a research manifest exists, ETF supplement receipts from
+2013, in addition to strict current integrity. Unknown lifecycle bounds and
+unresolved history remain failures. Exported snapshots are checked again
+before packaging or upload. These checks establish their declared scope,
+not complete upstream coverage; failed preflight keeps the previous release.
+
+The CN downloader also rechecks BaoStock lifecycle metadata for stocks whose
+last market date trails the database's latest session, including valuation-only
+runs. A matching source code, inactive status and explicit exit date are required;
+an exit date conflicting with stored market bars is rejected. Updating lifecycle
+metadata retains historical prices and industry classifications.
 
 ## Weekly Repair
 

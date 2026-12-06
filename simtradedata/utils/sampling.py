@@ -11,6 +11,8 @@ from datetime import datetime
 
 import pandas as pd
 
+CONSTITUENT_INDICES = ('000016.SS', '000300.SS', '000905.SS')
+
 
 def generate_monthly_start_dates(start_date: str, end_date: str = None) -> list:
     """Generate monthly sampling dates (first of each month) for stock pool.

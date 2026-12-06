@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import duckdb
+import numpy as np
 import pandas as pd
 import requests
 from curl_cffi import requests as browser_requests
@@ -49,21 +50,29 @@ def _receipt_covers(receipt, start, end):
     return pd.Timedelta(0) <= age < pd.Timedelta(hours=6)
 
 
+def _browser_response(url, post, headers):
+    try:
+        return browser_requests.request(
+            "POST" if post else "GET", url, data=post,
+            headers={key: value for key, value in headers.items() if key.lower() != "user-agent"},
+            timeout=(10, 30), impersonate="chrome",
+        )
+    except browser_requests.exceptions.RequestException as error:
+        message = "EastMoney 行情连接失败" if url.startswith("https://push2his.eastmoney.com/") else "ETF来源连接失败"
+        raise ConnectionError(message) from error
+
+
 @retry(config=RetryConfig(max_retries=2, base_delay=1))
 def _response(url, post, headers):
     if url.startswith("https://push2his.eastmoney.com/"):
-        try:
-            response = browser_requests.request(
-                "POST" if post else "GET", url, data=post,
-                headers={key: value for key, value in headers.items() if key.lower() != "user-agent"},
-                timeout=(10, 30), impersonate="chrome",
-            )
-        except browser_requests.exceptions.RequestException as error:
-            raise ConnectionError("EastMoney 行情连接失败") from error
+        response = _browser_response(url, post, headers)
     else:
-        response = requests.request(
-            "POST" if post else "GET", url, data=post, headers=headers, timeout=(10, 30)
-        )
+        try:
+            response = requests.request(
+                "POST" if post else "GET", url, data=post, headers=headers, timeout=(10, 30)
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            response = _browser_response(url, post, headers)
     status = response.status_code
     if status in {429, 500, 502, 503, 504}:
         raise ConnectionError("temporary ETF provider response")
@@ -104,7 +113,7 @@ def date_range(start, end=None):
     return start_date.strftime("%Y-%m-%d"), cutoff
 
 
-def local_etfs(data_dir, symbols=None):
+def local_etfs(data_dir, symbols=None, cutoff=None):
     if symbols is not None:
         return list(
             dict.fromkeys(symbol for symbol in symbols if is_exchange_etf(symbol))
@@ -118,7 +127,16 @@ def local_etfs(data_dir, symbols=None):
         rows = conn.execute(
             "SELECT DISTINCT symbol FROM stocks ORDER BY symbol"
         ).fetchall()
-    return [symbol for (symbol,) in rows if is_exchange_etf(symbol)] or list(CORE_ETFS)
+        delisted = set()
+        if "stock_metadata" in {row[0] for row in conn.execute("SHOW TABLES").fetchall()}:
+            columns = {row[0] for row in conn.execute("DESCRIBE stock_metadata").fetchall()}
+            if "de_listed_date" in columns:
+                end = pd.Timestamp(cutoff if cutoff is not None else default_end_date()).date()
+                delisted = {row[0] for row in conn.execute(
+                    "SELECT symbol FROM stock_metadata WHERE TRY_CAST(de_listed_date AS DATE)<=?", [end]
+                ).fetchall()}
+    etfs = [symbol for (symbol,) in rows if is_exchange_etf(symbol)]
+    return [symbol for symbol in etfs if symbol not in delisted] if etfs else list(CORE_ETFS)
 
 
 def parse_symbols(value):
@@ -267,6 +285,10 @@ def _local_market(data_dir, symbol, cutoff):
 
 
 def _local_input_matches(data_dir, unit, receipt):
+    if unit == 'csi300':
+        if not receipt.get('checked_end'):
+            return False
+        return _local_csi300(data_dir, pd.Timestamp(receipt['checked_end']))[-1] == receipt.get('local_input_sha256')
     if f"unadjusted/{unit}" not in receipt.get("datasets", []):
         return True
     _, _, digest = _local_market(data_dir, unit, pd.Timestamp(receipt["checked_end"]))
@@ -278,7 +300,7 @@ def pending(data_dir, start, end, symbols=None):
     root = Path(data_dir) / "etf_research"
     try:
         manifest = _manifest(root)
-        units = local_etfs(data_dir, symbols)
+        units = local_etfs(data_dir, symbols, end)
         if not units:
             return False
         if manifest.get("parser_sha256") != _parser_hash():
@@ -433,7 +455,9 @@ def _fund(client, symbol, cutoff, data_dir):
     text = client.fetch(
         f"https://fund.eastmoney.com/pingzhongdata/{code}.js", f"{code}.js"
     ).read_text(encoding="utf-8-sig")
-    nav = parsers.nav_frame(text, code, cutoff)
+    money_market = bool(re.search(r"\bvar\s+ishb\s*=", text)) and parsers.js_value(text, "ishb") is True
+    nav = (parsers.money_market_frame(text, code, cutoff) if money_market
+           else parsers.nav_frame(text, code, cutoff))
     nav["symbol"] = symbol
     nav["currency"] = "CNY"
     profile_text = client.fetch(
@@ -483,11 +507,14 @@ def _fund(client, symbol, cutoff, data_dir):
     identity = dict(
         symbol=symbol,
         fund_name=parsers.js_value(text, "fS_name"),
+        fund_type="money_market" if money_market else "etf",
         profile=profile,
         historical_tracking_changes_verified=False,
     )
     datasets = [
-        (f"nav/{symbol}", nav, identity, "公布时点未知；禁止当日净值信号"),
+        (f"money_market/{symbol}" if money_market else f"nav/{symbol}", nav, identity,
+         "万份收益与七日年化百分比，不是净值；公布时点未知，禁止当日信号" if money_market
+         else "公布时点未知；禁止当日净值信号"),
         (
             f"shares/{symbol}",
             shares,
@@ -516,16 +543,18 @@ def _fund(client, symbol, cutoff, data_dir):
 def _index(client, unit, cutoff):
     result = []
     if unit == "nasdaq100":
+        # Match the official History.js toISONonUtcString request contract.
+        dates = f"startDate=2010-01-01T00:00:00.000&endDate={cutoff.date()}T00:00:00.000"
         chart = client.fetch(
             "https://indexes.nasdaqomx.com/Index/HistoryChartData",
             "xndx_chart.json",
-            post=f"id=XNDX&startDate=2010-01-01&endDate={cutoff.date()}",
+            post=f"id=XNDX&{dates}",
             referer="https://indexes.nasdaqomx.com/Index/History/XNDX",
         )
         history = client.fetch(
             "https://indexes.nasdaqomx.com/Index/HistoryData",
             "xndx_history.json",
-            post=f"id=XNDX&startDate=2010-01-01&endDate={cutoff.date()}&timeOfDay=EOD",
+            post=f"id=XNDX&{dates}&timeOfDay=EOD",
             referer="https://indexes.nasdaqomx.com/Index/History/XNDX",
         )
         frame = parsers.nasdaq_total_return(
@@ -575,7 +604,33 @@ def _index(client, unit, cutoff):
     return result
 
 
+def _local_csi300(data_dir, cutoff):
+    from simtradedata.config.field_mappings import BENCHMARK_CONFIG
+    frame = pd.DataFrame()
+    calendar, expected, digest = _local_market(data_dir, '000300.SS', cutoff)
+    database = Path(data_dir) / 'cn.duckdb'
+    if database.exists() and BENCHMARK_CONFIG['default_index'] == '000300.SS':
+        with duckdb.connect(str(database), read_only=True) as conn:
+            if 'benchmark' in {row[0] for row in conn.execute('SHOW TABLES').fetchall()}:
+                frame = conn.execute('SELECT date,open,close,high,low,volume,money FROM benchmark WHERE date<=? ORDER BY date', [cutoff.date()]).fetchdf()
+    digest = hashlib.sha256(digest.encode())
+    if not frame.empty:
+        digest.update(pd.util.hash_pandas_object(frame, index=False).values.tobytes())
+    return frame, expected, calendar.attrs['expected_day_verified'], digest.hexdigest() if not frame.empty else None
+
+
 def _csi300(client, cutoff):
+    frame, expected, verified, client.local_input_sha256 = _local_csi300(client.root.parent, cutoff)
+    if verified and not frame.empty and frame.date.eq(pd.Timestamp(expected)).any():
+        frame = parsers.clean_daily(frame, ['open', 'close', 'high', 'low'], cutoff)
+        quantities = frame[['volume', 'money']]
+        if not np.isfinite(quantities).all().all() or (quantities < 0).any().any():
+            raise ValueError('本地沪深300成交量或成交额无效')
+        if (frame.high < frame[['open', 'close', 'low']].max(axis=1)).any() or (frame.low > frame[['open', 'close', 'high']].min(axis=1)).any():
+            raise ValueError('本地沪深300 OHLC边界无效')
+        frame['available_at'] = ((pd.DatetimeIndex(frame.date) + pd.Timedelta(hours=15))
+                                .tz_localize('Asia/Shanghai').tz_convert('UTC'))
+        return [('indexes/csi300', frame, {'code': '000300', 'currency': 'CNY'}, '境内15:00收盘后可用')]
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get?" + urlencode(
         dict(
             secid="1.000300",
@@ -755,7 +810,7 @@ def update(
     start, cutoff = date_range(start, end)
     if symbols is not None and any(not is_exchange_etf(symbol) for symbol in symbols):
         raise ValueError("ETF补充数据只接受交易所ETF代码")
-    selected = local_etfs(data_dir, symbols)
+    selected = local_etfs(data_dir, symbols, cutoff)
     if not selected:
         return {"written": 0, "failed_units": [], "skipped": 0}
     root.mkdir(parents=True, exist_ok=True)
@@ -874,7 +929,7 @@ def update(
                 )
                 if missing:
                     detail = "来源尚无可用记录：" + ", ".join(missing)
-                    candidate["units"][unit].update(detail=detail, missing_datasets=missing)
+                    candidate["units"][unit].update(detail=detail, missing_datasets=missing, category="source_empty")
                 candidate["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
                 candidate["parser_sha256"] = parser_sha256
                 temporary.write_text(json.dumps(candidate, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
@@ -884,9 +939,13 @@ def update(
                     expected_sources.update(record["source_receipts"])
                 written += unit_written
                 if missing:
-                    failures.append({"unit": unit, "detail": detail})
+                    failures.append({"unit": unit, "detail": detail, "status": "partial", "category": "source_empty"})
             except Exception as error:
                 detail = str(error)
+                category = ("source_unavailable" if isinstance(error, parsers.SourceUnavailable)
+                            else "transport_error" if isinstance(error, (requests.RequestException, browser_requests.exceptions.RequestException, TimeoutError, ConnectionError))
+                            else "validation_error" if isinstance(error, ValueError)
+                            else "processing_error")
                 try:
                     temporary.unlink(missing_ok=True)
                     protected = {source for record in manifest["datasets"].values() for source in record["sources"]}
@@ -909,11 +968,12 @@ def update(
                         version.rmdir()
                 except OSError as cleanup_error:
                     detail += f"; cleanup failed: {cleanup_error}"
-                failures.append({"unit": unit, "detail": detail})
+                failures.append({"unit": unit, "detail": detail, "status": "failed", "category": category})
                 manifest["units"][unit] = {
                     **receipt,
                     "status": "failed",
                     "detail": detail,
+                    "category": category,
                 }
                 manifest["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
                 manifest["parser_sha256"] = parser_sha256

@@ -750,6 +750,9 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
         set -euo pipefail
         script="$1"
         shift
+        if [[ "$script" == "-m" && "${1:-}" == "simtradedata.update_validation" ]]; then
+          exit 0
+        fi
         if [[ "$script" == "scripts/export_parquet.py" ]]; then
           market=""
           while [[ $# -gt 0 ]]; do

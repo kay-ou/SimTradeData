@@ -151,7 +151,10 @@ def test_primary_update_checks_financials_without_downloading_prices_or_pcf(tmp_
     from simtradedata.web import plans, operations, recommendations
     seed_primary(tmp_path)
     with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
-        writer.conn.execute("INSERT INTO stocks(symbol,date,close) VALUES ('600000.SS','2026-11-19',10)")
+        writer.conn.execute('CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)')
+        for day in ['2026-11-18','2026-11-19','2026-11-20']:
+            writer.conn.execute("INSERT INTO exchange_calendar VALUES (?,true)", [day])
+            writer.conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) VALUES ('600000.SS',?,10,11,9,10,100,1000)", [day])
     calls = source(monkeypatch, valid=valid)
     monkeypatch.setattr(plans, 'daily_database_pending', lambda *args: False)
     monkeypatch.setattr(recommendations, 'daily_database_pending', lambda *args: False)

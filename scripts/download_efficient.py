@@ -97,6 +97,43 @@ class EfficientBaoStockDownloader:
         ).fetchone()
         return row[0] == 0
 
+    def refresh_stale_lifecycle(self, stock_pool):
+        """Verify exit dates for stale stocks, including valuation-only runs."""
+        import duckdb
+        from simtradedata.web.daily_repair import FIELDS, classify_exited_records
+        target = self.writer.get_max_date('stocks')
+        result = {'updated': 0, 'failed_units': []}
+        if not target or not stock_pool:
+            return result
+        stale = self.writer.conn.execute("""
+            SELECT s.symbol FROM stocks s LEFT JOIN stock_metadata m ON m.symbol=s.symbol
+            WHERE s.symbol IN (SELECT unnest(?::VARCHAR[]))
+            AND (TRY_CAST(m.de_listed_date AS DATE) IS NULL OR TRY_CAST(m.de_listed_date AS DATE)>?)
+            GROUP BY s.symbol HAVING MAX(s.date)<? ORDER BY s.symbol
+        """, [stock_pool, target, target]).fetchall()
+        day = pd.Timestamp(target).date()
+        for (symbol,) in stale:
+            try:
+                halted = self.writer.conn.execute("""SELECT 1 FROM stock_status WHERE status_type='HALT'
+                    AND coalesce(TRY_CAST(date AS DATE),try_strptime(date,'%Y%m%d')::DATE)=?
+                    AND json_contains(TRY_CAST(symbols AS JSON),to_json(?::VARCHAR)) LIMIT 1""", [day, symbol]).fetchone()
+                if halted:
+                    continue
+                basic = self.standard_fetcher.fetch_stock_basic(symbol)
+                # This missing-day description is used only for classification,
+                # never inserted as a market row.
+                remaining = {day: {field: float('nan') for field in FIELDS}}
+                notes = classify_exited_records(self.writer, symbol, remaining, basic)
+                if notes:
+                    result['updated'] += 1
+                else:
+                    result['failed_units'].append({'unit': symbol, 'detail': '来源未确认退出交易，保留原状态'})
+            except duckdb.FatalException:
+                raise
+            except Exception as error:
+                result['failed_units'].append({'unit': symbol, 'detail': str(error)})
+        return result
+
     def download_stock_data(
         self, symbol: str, start_date: str, end_date: str
     ) -> dict:
@@ -501,10 +538,12 @@ def download_all_data(
         )
         downloader.unified_fetcher.login()
         downloader.standard_fetcher.login()
+        stage_failures = []
 
         try:
             # Get stock pool - merge from multiple sources
             from simtradedata.utils.sampling import (
+                CONSTITUENT_INDICES,
                 generate_monthly_end_dates,
                 generate_monthly_start_dates,
             )
@@ -556,6 +595,8 @@ def download_all_data(
                     date_str = date_obj.strftime("%Y-%m-%d")
                     try:
                         rs = bs.query_all_stock(day=date_str)
+                        if rs.error_code != '0':
+                            raise RuntimeError(f'{rs.error_code}: {rs.error_msg}')
                         if rs.error_code == "0":
                             stocks_df = read_baostock_result(rs)
                             if not stocks_df.empty:
@@ -566,6 +607,7 @@ def download_all_data(
                         downloader.writer.add_sampled_date(date_obj.date())
                     except Exception as e:
                         logger.error(f"Failed to sample {date_str}: {e}")
+                        stage_failures.append({'unit':f'stock_pool/{date_str}','detail':str(e)})
 
                 # Merge with existing stocks from TDX import
                 all_stocks |= existing_stocks
@@ -655,6 +697,7 @@ def download_all_data(
                             skipped += len(batch) - len(metadata_list)
                         except Exception as e:
                             logger.error(f"Batch failed: {e}")
+                            stage_failures.append({'unit':','.join(batch),'detail':str(e)})
                             pbar.update(len(batch))
 
                 print("=" * 60)
@@ -676,6 +719,7 @@ def download_all_data(
                     print("  Stock status saved")
                 except Exception as e:
                     logger.error(f"Failed to aggregate stock status: {e}")
+                    stage_failures.append({'unit':'stock_status','detail':str(e)})
 
             # Download quarterly fundamentals (skip in valuation-only mode)
             if not skip_fundamentals and not valuation_only:
@@ -686,6 +730,7 @@ def download_all_data(
                     )
                 except Exception as e:
                     logger.error(f"Failed to download fundamentals: {e}")
+                    stage_failures.append({'unit':'fundamentals','detail':str(e)})
 
             # Download global data
             print("\nDownloading global data...")
@@ -696,6 +741,14 @@ def download_all_data(
                 print("    Done")
             except Exception as e:
                 logger.error(f"Failed to refresh daily stock status: {e}")
+                stage_failures.append({'unit':'stock_status','detail':str(e)})
+
+            if not downloader.skip_metadata:
+                lifecycle = downloader.refresh_stale_lifecycle(stock_pool)
+                stage_failures.extend(lifecycle['failed_units'])
+                print(f"\nVerified stock exits: {lifecycle['updated']}")
+                for failure in lifecycle['failed_units']:
+                    print(f"  Lifecycle pending {failure['unit']}: {failure['detail']}")
 
             # Trading calendar (skip in valuation-only mode)
             if not valuation_only:
@@ -705,6 +758,12 @@ def download_all_data(
                         start_date_str, end_date_str
                     )
                     if not trade_cal.empty:
+                        downloader.writer.conn.execute('CREATE TABLE IF NOT EXISTS exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN NOT NULL)')
+                        downloader.writer.conn.register('baostock_calendar', trade_cal)
+                        try:
+                            downloader.writer.conn.execute('INSERT OR REPLACE INTO exchange_calendar SELECT calendar_date::DATE,is_trading_day::BOOLEAN FROM baostock_calendar')
+                        finally:
+                            downloader.writer.conn.unregister('baostock_calendar')
                         trade_days = trade_cal[trade_cal["is_trading_day"] == "1"]
                         trade_days = trade_days.rename(
                             columns={"calendar_date": "trade_date"}
@@ -713,6 +772,7 @@ def download_all_data(
                         print(f"    {len(trade_days)} days")
                 except Exception as e:
                     logger.error(f"Failed to download trading calendar: {e}")
+                    stage_failures.append({'unit':'calendar','detail':str(e)})
 
             # Benchmark index (skip in valuation-only mode)
             if not valuation_only:
@@ -727,18 +787,19 @@ def download_all_data(
                         print(f"    {len(benchmark_df)} days")
                 except Exception as e:
                     logger.error(f"Failed to download benchmark: {e}")
+                    stage_failures.append({'unit':'benchmark','detail':str(e)})
 
             # Index constituents (use month-end sampling to match PTrade)
             # Check existing data to skip already downloaded dates
             print("  Index constituents...")
             try:
                 # Get existing index constituent dates
-                existing_dates = set()
+                existing_units = set()
                 try:
                     result = downloader.writer.conn.execute(
-                        "SELECT DISTINCT date FROM index_constituents"
+                        "SELECT index_code,date FROM index_constituents"
                     ).fetchall()
-                    existing_dates = {row[0] for row in result}
+                    existing_units = {(code,pd.Timestamp(day).strftime('%Y%m%d')) for code,day in result}
                 except Exception:
                     pass
 
@@ -747,16 +808,18 @@ def download_all_data(
                 )
 
                 # Filter to only new dates
-                new_dates = [d for d in index_sample_dates if d.strftime("%Y%m%d") not in existing_dates]
+                new_dates = [d for d in index_sample_dates if any((code,d.strftime('%Y%m%d')) not in existing_units for code in CONSTITUENT_INDICES)]
 
                 if not new_dates:
                     print(f"    All {len(index_sample_dates)} dates already downloaded")
                 else:
-                    print(f"    Downloading {len(new_dates)} new dates (skipping {len(existing_dates)} existing)...")
+                    print(f"    Downloading {len(new_dates)} dates with missing index units...")
                     for date_obj in new_dates:
                         date_str = date_obj.strftime("%Y%m%d")
 
-                        for index_code in ["000016.SS", "000300.SS", "000905.SS"]:
+                        for index_code in CONSTITUENT_INDICES:
+                            if (index_code,date_str) in existing_units:
+                                continue
                             try:
                                 stocks_df = downloader.standard_fetcher.fetch_index_stocks(
                                     index_code, date_obj.strftime("%Y-%m-%d")
@@ -775,10 +838,12 @@ def download_all_data(
                                     )
                             except Exception as e:
                                 logger.warning(f"Index {index_code} {date_str}: {e}")
+                                stage_failures.append({'unit':f'{index_code}/{date_str}','detail':str(e)})
 
                     print(f"    Done ({len(new_dates)} dates)")
             except Exception as e:
                 logger.error(f"Failed to download index constituents: {e}")
+                stage_failures.append({'unit':'index_constituents','detail':str(e)})
 
         finally:
             try:
@@ -795,6 +860,17 @@ def download_all_data(
                 logger.warning("Failed to logout standard_fetcher: %s", e)
 
         # Summary
+        from simtradedata.update_validation import require_updates
+        scopes = [{'dataset':'valuation'}, {'dataset':'stock_status'}, {'dataset':'index_constituents'}]
+        if not valuation_only:
+            scopes.extend([{'dataset':'daily'}, {'dataset':'benchmark'}, {'dataset':'calendar'}])
+            if not skip_metadata:
+                scopes.append({'dataset':'metadata'})
+        if not skip_fundamentals and not valuation_only:
+            scopes.append({'dataset':'fundamentals','financial_source':'baostock'})
+        scopes = [{**scope,'start_date':start_date_str,'end_date':end_date_str,'symbols':stock_pool} for scope in scopes]
+        require_updates(db_path.parent, scopes, stage_failures + [{'unit':symbol,'detail':'证券下载失败'}
+                        for symbol in sorted(set(downloader.failed_stocks))], db_path=db_path)
         print("\n" + "=" * 70)
         print("Download Complete!")
         print("=" * 70)

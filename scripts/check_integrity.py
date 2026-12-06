@@ -702,8 +702,8 @@ def check_integrity(
         _add_check(
             checks,
             "active_stocks_latest",
-            # stale 表示停牌/停更，不等于缺数据：写入报告但不阻断发布。
-            len(stock_status["missing"]) == 0,
+            # 已知停牌由 allow_stale_symbols 排除；未核实的停更必须阻断。
+            not stock_status["missing"] and not stock_status["stale"],
             expected=len(symbols),
             actual=stock_status["latest_count"],
             missing=stock_status["missing"][:max_examples],
@@ -724,8 +724,7 @@ def check_integrity(
             _add_check(
                 checks,
                 "active_valuation_latest",
-                # 同上：stale 只记录，只有完全缺失才阻断。
-                len(valuation_status["missing"]) == 0,
+                not valuation_status["missing"] and not valuation_status["stale"],
                 expected=len(symbols),
                 actual=valuation_status["latest_count"],
                 missing=valuation_status["missing"][:max_examples],

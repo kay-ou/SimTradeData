@@ -761,7 +761,16 @@ def main(argv=None):
             result['financials'] = financial
             result['failed_units'].extend(financial['failed_units'])
         emit(stage="verify", message="数据处理结束，正在核验结果；任务尚未完成", result=result)
-        return 1 if result["failed_units"] else 0
+        from simtradedata.update_validation import validate_updates
+        scopes = [plan['request']]
+        if financial_plan is not None:
+            scopes.append(financial_plan['request'])
+        if 'etf_research' in result:
+            scopes.append({**request, 'dataset':'etf_research'})
+        result['validation'] = validate_updates(data_dir, scopes, result['failed_units'])
+        result['failed_units'] = result['validation']['failed_units']
+        emit(stage='verify', message='更新验收通过' if result['validation']['status'] == 'pass' else '更新验收失败，仍有未解决项', result=result)
+        return 1 if result['validation']['status'] != 'pass' else 0
 
 
 if __name__ == "__main__":

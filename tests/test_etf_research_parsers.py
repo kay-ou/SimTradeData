@@ -40,6 +40,45 @@ def test_nav_uses_china_date_and_does_not_invent_publication_time():
         nav_frame(nav_source(), "513500")
 
 
+def money_market_source():
+    stamp = int(pd.Timestamp("2020-01-02", tz="Asia/Shanghai").timestamp() * 1000)
+    return ('var fS_code="159001"; var ishb=true; '
+            'var Data_millionCopiesIncome=' + json.dumps([[stamp, 0.25]]) + '; '
+            'var Data_sevenDaysYearIncome=' + json.dumps([[stamp, 0.95]]) + ';')
+
+
+def test_money_market_preserves_yield_units_without_inventing_nav():
+    frame = parsers.money_market_frame(money_market_source(), "159001", CUTOFF)
+    assert frame.date.tolist() == [pd.Timestamp("2020-01-02")]
+    assert frame.income_per_10000.iloc[0] == 0.25
+    assert frame.seven_day_annualized_pct.iloc[0] == 0.95
+    assert "unit_nav" not in frame and "cumulative_nav" not in frame
+    assert frame.published_at.isna().all() and not frame.signal_eligible.any()
+
+
+@pytest.mark.parametrize("replacement", ["false", '"true"'])
+def test_money_market_requires_explicit_source_type(replacement):
+    with pytest.raises(ValueError):
+        parsers.money_market_frame(money_market_source().replace("ishb=true", "ishb=" + replacement), "159001", CUTOFF)
+
+
+def test_money_market_rejects_wrong_identity_and_invalid_income():
+    with pytest.raises(ValueError):
+        parsers.money_market_frame(money_market_source(), "159003", CUTOFF)
+    with pytest.raises(ValueError):
+        parsers.money_market_frame(money_market_source().replace("0.25", '"Infinity"'), "159001", CUTOFF)
+
+
+def test_missing_fund_page_and_empty_market_are_distinct_from_identity_mismatch():
+    with pytest.raises(parsers.SourceUnavailable, match="页面"):
+        nav_frame('<html><title>页面未找到 - 东方财富网</title></html>', "159917")
+    with pytest.raises(parsers.SourceUnavailable, match="无行情"):
+        market_frame({"data": None}, "159522")
+    with pytest.raises(ValueError, match="标识不一致") as error:
+        market_frame({"data": {"code": "159001"}}, "159522")
+    assert not isinstance(error.value, parsers.SourceUnavailable)
+
+
 def test_daily_validation_rejects_null_dates_before_cutoff_filtering():
     frame = pd.DataFrame({"date": ["2020-01-02", None], "close": [1.0, 2.0]})
     with pytest.raises(ValueError, match="日期"):
@@ -218,6 +257,21 @@ def test_historical_shares_preserve_missing_values_without_fabricating_zero_flow
         frame.subscriptions_100m.isna().all() and frame.net_assets_100m_cny.isna().all()
     )
     assert not frame.signal_eligible.any()
+
+
+def test_share_footnotes_are_preserved_without_treating_aggregate_as_etf_shares():
+    html = """<table><tr><th>日期</th><th>期间申购（亿份）</th><th>期间赎回（亿份）</th>
+    <th>期末总份额（亿份）</th><th>期末净资产（亿元）</th><th>净资产变动率</th></tr>
+    <tr><td>2020-03-31</td><td>---</td><td>---</td><td>2.53*</td><td>---</td><td>---</td></tr>
+    <tr><td colspan="6">说明：* 表示该日数据为货币ETF和货币B的份额之和。</td></tr>
+    <tr><td colspan="6">* 表示该日数据为货币ETF和货币B的净资产之和。</td></tr></table>"""
+    reports = pd.DataFrame({"title": ["2020年第一季度报告"], "available_at": [pd.Timestamp("2020-04-29", tz="UTC")], "notice_id": ["one"]})
+    frame = share_history("var gmbd_apidata={content:" + json.dumps(html) + "};", reports, "159005")
+    assert len(frame) == 1 and frame.date.iloc[0] == pd.Timestamp("2020-03-31")
+    assert frame.source_aggregate.iloc[0]
+    assert pd.isna(frame.total_shares_100m.iloc[0])
+    assert not frame.signal_eligible.any()
+    assert "份额之和" in frame.precision_note.iloc[0]
 
 
 def test_nasdaq_trade_date_label_is_not_shifted_to_previous_us_date():

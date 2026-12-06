@@ -780,6 +780,7 @@ def download_all_data(
                     downloader.fix_exrights_precision()
                 except Exception as e:
                     logger.error(f"Failed to fix exrights: {e}")
+                    failed_financial.append({'unit':'exrights_precision','detail':str(e)})
 
             # Download batch fundamentals
             if not skip_fundamentals:
@@ -802,14 +803,21 @@ def download_all_data(
                 with SmartRouter() as router:
                     trade_cal = router.get_trade_calendar(start_date_str, end_date_str)
                 if not trade_cal.empty:
+                    downloader.writer.conn.execute('CREATE TABLE IF NOT EXISTS exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN NOT NULL)')
+                    downloader.writer.conn.register('mootdx_calendar', trade_cal)
+                    downloader.writer.conn.execute('INSERT OR REPLACE INTO exchange_calendar SELECT calendar_date::DATE,is_trading_day::BOOLEAN FROM mootdx_calendar')
+                    downloader.writer.conn.unregister('mootdx_calendar')
                     trade_days = trade_cal[trade_cal["is_trading_day"] == "1"]
                     trade_days = trade_days.rename(
                         columns={"calendar_date": "trade_date"}
                     )
                     downloader.writer.write_trade_days(trade_days)
                     print(f"    {len(trade_days)} days")
+                else:
+                    failed_financial.append({'unit':'calendar','detail':'交易日历来源为空'})
             except Exception as e:
                 logger.error(f"Failed to download trading calendar: {e}")
+                failed_financial.append({'unit':'calendar','detail':str(e)})
 
             # Benchmark index
             benchmark = BENCHMARK_CONFIG["default_index"]
@@ -820,8 +828,11 @@ def download_all_data(
                 if not benchmark_df.empty:
                     downloader.writer.write_benchmark(benchmark_df)
                     print(f"    {len(benchmark_df)} days")
+                else:
+                    failed_financial.append({'unit':'benchmark','detail':'基准行情来源为空'})
             except Exception as e:
                 logger.error(f"Failed to download benchmark: {e}")
+                failed_financial.append({'unit':'benchmark','detail':str(e)})
 
         finally:
             try:
@@ -847,6 +858,7 @@ def download_all_data(
         if downloader.failed_stocks:
             print(f"\nFailed stocks: {len(downloader.failed_stocks)}")
             logger.info(f"Failed stocks: {downloader.failed_stocks}")
+        failed_financial.extend({'unit':symbol,'detail':'证券下载失败'} for symbol in sorted(set(downloader.failed_stocks)))
         return {"failed_units": failed_financial}
 
 
@@ -934,6 +946,18 @@ def main(argv=None):
             fundamentals_only=args.fundamentals_only,
             reparse_fundamentals=args.reparse_fundamentals,
         )
+        from simtradedata.update_validation import require_updates
+        scopes = []
+        if not args.fundamentals_only:
+            scopes.extend([{'dataset':'exrights'}, {'dataset':'calendar'}, {'dataset':'benchmark'}])
+            if not args.skip_ohlcv:
+                scopes.append({'dataset':'daily'})
+        if not args.skip_fundamentals:
+            scopes.append({'dataset':'fundamentals','financial_dir':args.download_dir})
+        scopes = [{**scope,'start_date':first.isoformat(),'end_date':last.isoformat(),
+                   'mode':'reparse' if args.reparse_fundamentals else 'auto'} for scope in scopes]
+        failures = result.get('failed_units', []) if isinstance(result, dict) else [{'unit':'download','detail':'下载没有返回完整结果'}]
+        require_updates(Path(args.db_path or DEFAULT_DB_PATH).parent, scopes, failures, db_path=args.db_path or DEFAULT_DB_PATH)
     except (ValueError, RuntimeError) as error:
         print(f"Download failed: {error}")
         return 1

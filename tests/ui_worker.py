@@ -81,7 +81,6 @@ def fixture_fund(client, symbol, cutoff, directory):
 research._response = lambda *args: SimpleNamespace(content=b'{"fixture":"offline UI test data"}')
 research._fund = fixture_fund
 research._index = lambda client, unit, cutoff: [fixture_dataset(client, 'indexes/' + unit, cutoff, close=[1.])]
-research._csi300 = lambda client, cutoff: [fixture_dataset(client, 'indexes/csi300', cutoff, close=[1.])]
 research._gold = lambda client, cutoff: [fixture_dataset(client, 'indexes/au9999', cutoff, close=[1.])]
 research._fx = lambda client, cutoff, start, emit: [fixture_dataset(client, 'fx/usd_cny', cutoff,
                                                                  usd_cny=[7.], publication_date=[cutoff])]

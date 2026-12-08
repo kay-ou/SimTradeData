@@ -12,6 +12,7 @@ from typing import Any
 
 import duckdb
 
+from simtradedata.config.export_scope import include_fundamentals
 from simtradedata.config.field_mappings import (
     BENCHMARK_CONFIG,
     BENCHMARK_HISTORY_FLOOR,
@@ -213,6 +214,8 @@ def _check_cn_history_floor(
         return
 
     for table, compact in _CN_HISTORY_FLOOR_TABLES:
+        if table == "fundamentals" and not include_fundamentals():
+            continue
         if not _table_exists(conn, table):
             continue
         min_date, invalid_count, before_count = _history_floor_stats(
@@ -315,7 +318,12 @@ def _active_cn_symbols(
         ).fetchall()
         symbols = []
         anomalies = []
+        observed_stocks = {row[0] for row in conn.execute("SELECT DISTINCT symbol FROM stocks").fetchall()}
         for symbol, listed_date, de_listed_date, security_type, stock_name in rows:
+            if current_pool is None and symbol not in observed_stocks and all(
+                value in (None, "") for value in (listed_date, de_listed_date, security_type, stock_name)
+            ):
+                continue
             if not _is_listed(listed_date, target_date):
                 continue
             if not _is_active(de_listed_date, target_date):
@@ -573,6 +581,8 @@ def _inspect_export(
 
         if _cn_history_floor_date() is not None:
             for table, compact in _CN_HISTORY_FLOOR_TABLES:
+                if table == "fundamentals" and not include_fundamentals():
+                    continue
                 path_text = _CN_EXPORT_FLOOR_PATHS.get(table)
                 if path_text is None:
                     continue
@@ -597,14 +607,15 @@ def _inspect_export(
                     before_count=before_count,
                 )
 
-    fundamentals_dir = export_dir / "fundamentals"
-    _add_check(
-        checks,
-        "fundamentals_export_present",
-        fundamentals_dir.exists() and any(fundamentals_dir.glob("*.parquet")),
-        path=str(fundamentals_dir),
-        severity="warning",
-    )
+    if include_fundamentals():
+        fundamentals_dir = export_dir / "fundamentals"
+        _add_check(
+            checks,
+            "fundamentals_export_present",
+            fundamentals_dir.exists() and any(fundamentals_dir.glob("*.parquet")),
+            path=str(fundamentals_dir),
+            severity="warning",
+        )
 
     exrights_dir = export_dir / "exrights"
     _add_check(
@@ -626,6 +637,7 @@ def check_integrity(
     max_examples: int = 20,
 ) -> dict[str, Any]:
     """Check local data completeness and return a machine-readable report."""
+    export_fundamentals = include_fundamentals()
     db_file = Path(db_path)
     report: dict[str, Any] = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -635,6 +647,7 @@ def check_integrity(
         "checks": [],
         "verification_scope": "local availability and consistency; not source-level historical completeness",
         "source_completeness_verified": False,
+        "fundamentals_included": export_fundamentals,
     }
     checks = report["checks"]
 
@@ -803,7 +816,7 @@ def check_integrity(
             )
 
             # Fundamentals coverage check
-            if _table_exists(conn, "fundamentals"):
+            if export_fundamentals and _table_exists(conn, "fundamentals"):
                 fundamentals_status = _symbols_coverage_status(
                     conn, "fundamentals", symbols
                 )

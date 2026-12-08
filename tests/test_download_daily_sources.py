@@ -17,6 +17,7 @@ def setup_download(monkeypatch, args, tdx_ok=True):
         return {'status':'pass'}
     monkeypatch.setattr(download, 'require_updates', accept)
     monkeypatch.setattr(download, "run_calendar_sync", lambda: True)
+    monkeypatch.setattr(download, "run_lifecycle_sync", lambda: True)
     monkeypatch.setattr(
         download, "run_tdx_download_and_import", lambda: calls.append("tdx") or tdx_ok
     )
@@ -42,6 +43,22 @@ def test_default_download_uses_tdx_and_mootdx_only_for_extras(monkeypatch):
     assert calls[1][1]["skip_ohlcv"] is True
     assert calls[2] == "baostock"
     assert calls[3] == "etf"
+
+
+def test_tdx_source_only_downloads_prices_and_calendar(monkeypatch):
+    calls = setup_download(monkeypatch, ["--source", "tdx"])
+    scopes = []
+    monkeypatch.setattr(download, 'require_updates', lambda root, requested, *args: scopes.extend(requested))
+    download.main()
+    assert calls == ["tdx"]
+    assert {scope["dataset"] for scope in scopes} == {"daily", "calendar"}
+
+
+def test_tdx_source_failure_is_not_success(monkeypatch):
+    setup_download(monkeypatch, ["--source", "tdx"], tdx_ok=False)
+    with pytest.raises(SystemExit) as error:
+        download.main()
+    assert error.value.code == 1
 
 
 def test_failed_primary_does_not_enable_mootdx_daily_fallback(monkeypatch):

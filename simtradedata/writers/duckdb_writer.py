@@ -19,6 +19,7 @@ from typing import List, Optional
 import duckdb
 import pandas as pd
 
+from simtradedata.config.export_scope import include_fundamentals
 from simtradedata.config.field_mappings import (
     BENCHMARK_CONFIG,
     BENCHMARK_HISTORY_FLOOR,
@@ -1778,10 +1779,13 @@ class DuckDBWriter:
 
         try:
             # Compute derived fields before export
-            if market == "cn":
+            export_fundamentals = include_fundamentals()
+            if market == "cn" and export_fundamentals:
                 self.compute_derived_fundamentals()
 
             for subdir in ["stocks", "exrights", "fundamentals", "valuation", "metadata"]:
+                if subdir == "fundamentals" and not export_fundamentals:
+                    continue
                 (output_path / subdir).mkdir(parents=True, exist_ok=True)
 
             logger.info("Exporting stocks...")
@@ -1798,10 +1802,11 @@ class DuckDBWriter:
             if progress_callback:
                 progress_callback('exrights', 2)
 
-            logger.info("Exporting fundamentals...")
-            self._export_fundamentals_batch(output_path / "fundamentals", market=market)
-            if progress_callback:
-                progress_callback('fundamentals', 3)
+            if export_fundamentals:
+                logger.info("Exporting fundamentals...")
+                self._export_fundamentals_batch(output_path / "fundamentals", market=market)
+                if progress_callback:
+                    progress_callback('fundamentals', 3)
 
             logger.info("Exporting valuation...")
             self._export_valuation_batch(output_path / "valuation", market=market)
@@ -1879,7 +1884,9 @@ class DuckDBWriter:
         if market == "us":
             self._check_us_export_history(base_version, base_history_id)
 
-        self._restore_legacy_roa("")
+        export_fundamentals = include_fundamentals()
+        if export_fundamentals:
+            self._restore_legacy_roa("")
 
         if output_path.exists():
             safe_rmtree(output_path)
@@ -1902,11 +1909,13 @@ class DuckDBWriter:
                 WHERE date > ?::DATE AND date <= ?::DATE
             ) changed
             ORDER BY symbol
-        """, [target_version, base_version, base_version, base_version, target_version]).fetchall()]
-        if market == "cn":
+        """, [target_version, base_version, base_version, base_version, target_version]).fetchall()] if export_fundamentals else []
+        if market == "cn" and export_fundamentals:
             self.compute_derived_fundamentals(symbols=fund_symbols or None)
 
-        tables = ["stocks", "valuation", "fundamentals", "exrights"]
+        tables = ["stocks", "valuation", "exrights"]
+        if export_fundamentals:
+            tables.insert(2, "fundamentals")
         changed_tables = []
         changed_symbols = set()
         files = []
@@ -3157,6 +3166,8 @@ class DuckDBWriter:
             "description": f"SimTradeData export ({stock_count} stocks)",
             "export_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if not include_fundamentals():
+            manifest["datasets"] = ["stocks", "valuation", "exrights", "metadata"]
         if market == "cn":
             manifest["historical_evidence"] = {
                 "fundamentals_point_in_time_verified": False,

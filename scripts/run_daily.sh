@@ -112,7 +112,11 @@ run_download() {
   if [[ "$MARKET" == "us" ]]; then
     "$PYTHON" scripts/download_us.py
   else
-    "$PYTHON" scripts/download.py --tdx-download --skip-mootdx-ohlcv --skip-bonus-fix
+    local args=(--tdx-download --source "${SIMTRADE_DATA_DOWNLOAD_SOURCE:-all}" --skip-mootdx-ohlcv --skip-bonus-fix)
+    if [[ "${SIMTRADE_DATA_INCLUDE_FUNDAMENTALS:-1}" == "0" ]]; then
+      args+=(--skip-fundamentals)
+    fi
+    "$PYTHON" scripts/download.py "${args[@]}"
   fi
 }
 

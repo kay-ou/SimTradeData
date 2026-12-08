@@ -211,6 +211,46 @@ def run_calendar_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
         return False
 
 
+def run_lifecycle_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
+    """Confirm retirement dates missing from Redis status snapshots."""
+    import json
+    from datetime import date, timedelta
+    import pandas as pd
+    from simtradedata.fetchers.baostock_fetcher import BaoStockFetcher
+
+    writer = DuckDBWriter(db_path=db_path)
+    try:
+        target = writer.get_max_date("stocks")
+        if not target:
+            raise ValueError("No stock date available for lifecycle refresh")
+        cutoff = (date.fromisoformat(target) - timedelta(days=14)).strftime("%Y%m%d")
+        rows = writer.conn.execute("SELECT symbols FROM stock_status WHERE status_type='DELISTING' AND date>=?", [cutoff]).fetchall()
+        symbols = {symbol for row in rows for symbol in json.loads(row[0])}
+        for symbol in sorted(symbols):
+            previous = writer.conn.execute("SELECT de_listed_date FROM stock_metadata WHERE symbol=?", [symbol]).fetchone()
+            if previous and previous[0] and str(previous[0])[:10] <= target:
+                continue
+            with BaoStockFetcher() as fetcher:
+                basic = fetcher.fetch_stock_basic(symbol)
+            if len(basic) != 1:
+                raise ValueError(f"Cannot confirm retirement status: {symbol}")
+            record = basic.iloc[0]
+            if str(record["status"]) == "0":
+                retired = date.fromisoformat(str(record["outDate"]))
+                if retired.isoformat() > target:
+                    raise ValueError(f"Future retirement date: {symbol}")
+                writer.write_stock_metadata(pd.DataFrame([{
+                    "symbol": symbol, "de_listed_date": retired.isoformat(),
+                    "listing_status": "0", "security_type": str(record["type"]),
+                }]))
+        return True
+    except Exception as error:
+        print(f"Error in security lifecycle sync: {error}")
+        return False
+    finally:
+        writer.close()
+
+
 def run_mootdx_download(
     skip_fundamentals: bool = False,
     download_dir: str | None = None,
@@ -317,7 +357,7 @@ Examples:
     parser.add_argument(
         "--source",
         type=str,
-        choices=["mootdx", "baostock", "etf", "all"],
+        choices=["tdx", "mootdx", "baostock", "etf", "all"],
         default="all",
         help="Data source to download from (default: all)",
     )
@@ -393,7 +433,7 @@ Examples:
     print("SimTradeData Unified Download")
     print("=" * 70)
     print("\nData source responsibilities:")
-    tdx_enabled = bool(args.tdx_source or args.tdx_download or args.source == "all")
+    tdx_enabled = bool(args.tdx_source or args.tdx_download or args.source in {"tdx", "all"})
     if tdx_enabled:
         print("  TDX:      OHLCV bulk import (fast, from .day files)")
     print("  Mootdx:   XDXR and batch financials (OHLCV disabled)")
@@ -414,6 +454,8 @@ Examples:
 
     if not run_calendar_sync():
         degraded.append("trading calendar")
+    if args.source == "tdx" and not run_lifecycle_sync():
+        degraded.append("security lifecycle")
 
     # Phase 1: Mootdx
     mootdx_failed = False
@@ -484,7 +526,7 @@ Examples:
     if args.source in {'all','etf'} and not args.skip_etf_research:
         scopes.append({'dataset':'etf_research','start_date':args.etf_start_date,
                        'end_date':args.etf_end_date, 'symbols':parse_symbols(args.etf_symbols)})
-    if args.source in {'all','mootdx','baostock'}:
+    if args.source in {'tdx','all','mootdx','baostock'}:
         scopes.append({'dataset':'calendar','start_date':'2015-01-01'})
     failures = [{'unit':name,'detail':'请求的数据源阶段未完成'} for name in degraded]
     if not success:

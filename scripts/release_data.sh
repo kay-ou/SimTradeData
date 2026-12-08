@@ -167,6 +167,9 @@ release_market() {
     echo "ERROR: Export did not produce manifest.json"
     return 1
   fi
+  if [[ "${SIMTRADE_DATA_INCLUDE_FUNDAMENTALS:-1}" == "0" ]]; then
+    "$PYTHON" scripts/check_integrity.py --market "$market" --export-dir "$export_dir" --strict
+  fi
   "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$market" --export-dir "$export_dir"
 
   local version

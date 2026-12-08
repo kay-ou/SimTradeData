@@ -36,6 +36,13 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now simtradedata-daily-cn.timer
 ```
 
+Keep host data scope in `/etc/simtradedata.env` when updating these templates;
+do not recopy the example over an existing environment file. For an external
+valuation/metadata source, set `SIMTRADE_DATA_DOWNLOAD_SOURCE=tdx` and
+`SIMTRADE_DATA_INCLUDE_FUNDAMENTALS=0` in that same file. COS daily publishing
+uses the first verified session of each month for the baseline and publishes
+only deltas afterwards; a failed delta does not trigger a baseline fallback.
+
 Weekly repair and monthly reconcile templates are intentionally not enabled by
 default. Enable them only after runtime and data-source pressure are acceptable:
 

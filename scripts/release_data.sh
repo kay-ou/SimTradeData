@@ -21,6 +21,7 @@ PYTHON="${PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
 # ── Defaults ────────────────────────────────────────────────────────
 MARKET="cn"
 PUBLISH_TARGETS="github"          # local | github | cos | all
+DELTA_ONLY=false
 COS_BUCKET="${COS_BUCKET:-}"
 COS_REGION="${COS_REGION:-}"
 COS_KEY_PREFIX="${COS_KEY_PREFIX:-}"
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --market)          MARKET="$2"; shift 2 ;;
     --publish-targets) PUBLISH_TARGETS="$2"; shift 2 ;;
+    --delta-only)      DELTA_ONLY=true; shift ;;
     --cos-bucket)      COS_BUCKET="$2"; shift 2 ;;
     --cos-region)      COS_REGION="$2"; shift 2 ;;
     --cos-key-prefix)  COS_KEY_PREFIX="$2"; shift 2 ;;
@@ -55,6 +57,11 @@ fi
 
 if [[ "$PUBLISH_TARGETS" != "local" && "$PUBLISH_TARGETS" != "github" && "$PUBLISH_TARGETS" != "cos" && "$PUBLISH_TARGETS" != "all" ]]; then
   echo "ERROR: --publish-targets must be local, github, cos, or all"
+  exit 1
+fi
+
+if $DELTA_ONLY && [[ "$PUBLISH_TARGETS" != "cos" ]]; then
+  echo "ERROR: --delta-only requires --publish-targets cos"
   exit 1
 fi
 
@@ -137,6 +144,49 @@ prune_github_releases() {
 }
 
 # ── Publish single market ───────────────────────────────────────────
+release_cos_delta() {
+  local market="$1" base_version="$2"
+  if [[ -z "$base_version" ]]; then
+    echo "ERROR: delta-only publishing requires an existing COS baseline"
+    return 1
+  fi
+  local archive_dir
+  archive_dir=$(mktemp -d "/tmp/data-${market}-delta.XXXXXX")
+  trap 'rm -rf "$archive_dir"' RETURN EXIT
+  local archive="$archive_dir/delta.tar.gz"
+  local manifest="$archive_dir/manifest.json"
+  local integrity="$archive_dir/integrity.json"
+  "$PYTHON" scripts/check_integrity.py --market "$market" --strict --json-output "$integrity" || return 1
+  "$PYTHON" scripts/api_export_delta.py --market "$market" --last-sync "$base_version" --output "$archive" || return 1
+  tar -xOf "$archive" manifest.json > "$manifest" || return 1
+  if ! delta_versions_are_valid < "$manifest" || ! delta_is_publishable < "$manifest"; then
+    echo "ERROR: delta is unavailable or invalid; baseline publishing is not allowed"
+    return 1
+  fi
+  if ! run_cos_python -c 'import json, sys
+m=json.load(open(sys.argv[1])); report=json.load(open(sys.argv[2]))
+raise SystemExit(0 if m["from_version"] == sys.argv[3] and m["to_version"] == report["target_date"] and report["status"] == "pass" else 1)' "$manifest" "$integrity" "$base_version"; then
+    echo "ERROR: delta does not match the verified publication range"
+    return 1
+  fi
+  local version archive_name
+  version=$(run_cos_python -c 'import json,sys; print(json.load(open(sys.argv[1]))["to_version"])' "$manifest")
+  archive_name="data-${market}-${base_version}-to-${version}-delta.tar.gz"
+  "$PYTHON" scripts/export_parquet.py --market "$market" --metadata-only || return 1
+  mv "$archive" "$archive_dir/$archive_name"
+  archive="$archive_dir/$archive_name"
+  run_cos_upload --skip-index --file "$archive" --data-manifest "$manifest" \
+    --bucket "$COS_BUCKET" --region "$COS_REGION" --key-prefix "$COS_KEY_PREFIX" || return 1
+  run_cos_upload --index-only --file "$archive" --data-manifest "$manifest" \
+    --bucket "$COS_BUCKET" --region "$COS_REGION" --key-prefix "$COS_KEY_PREFIX" \
+    "${COS_RETENTION_ARGS[@]}" || return 1
+  mkdir -p "$LOCAL_RELEASE_DIR"
+  cp "$archive" "$LOCAL_RELEASE_DIR/$archive_name" || return 1
+  rm -rf "$archive_dir"
+  trap - RETURN EXIT
+  echo "Published COS delta $base_version -> $version"
+}
+
 release_market() {
   local market="$1"
   local export_dir="$PROJECT_ROOT/data/export/$market"
@@ -154,6 +204,12 @@ release_market() {
       echo "ERROR: failed to determine latest COS version for $market"
       cos_lookup_ok=false
     fi
+  fi
+
+  if $DELTA_ONLY; then
+    $cos_lookup_ok || return 1
+    release_cos_delta "$market" "$cos_base_version"
+    return $?
   fi
 
   # 1. Export
@@ -206,21 +262,6 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
   local local_ok=true
   local github_ok=true
   local cos_ok="$cos_lookup_ok"
-
-  # 3a. Local artifact / authorized index mirror
-  if [[ "$PUBLISH_TARGETS" == "local" || "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
-    echo ""
-    echo "=== Publishing locally ==="
-    mkdir -p "$LOCAL_RELEASE_DIR"
-    cp "$archive" "$local_archive" || local_ok=false
-    if $local_ok; then
-      echo "  -> $local_archive"
-      # delta 归档全部保留；baseline 只保留近 MAX_BASELINES 个；floor 历史基准包永久保留
-      prune_local_archives
-    else
-      echo "  ERROR: local publish failed"
-    fi
-  fi
 
   # 3b. GitHub Release
   if [[ "$PUBLISH_TARGETS" == "github" || "$PUBLISH_TARGETS" == "all" ]]; then
@@ -334,6 +375,25 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
       elif $cos_mutation_allowed; then
         cos_ok=false
       fi
+    fi
+  fi
+
+  # 3a. Local artifact / authorized index mirror
+  if [[ "$PUBLISH_TARGETS" == "local" || "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
+    if ! $cos_ok || ! $github_ok; then
+      echo "ERROR: remote publish failed; local baseline is not recorded"
+      return 1
+    fi
+    echo ""
+    echo "=== Publishing locally ==="
+    mkdir -p "$LOCAL_RELEASE_DIR"
+    cp "$archive" "$local_archive" || local_ok=false
+    if $local_ok; then
+      echo "  -> $local_archive"
+      # delta 归档全部保留；baseline 只保留近 MAX_BASELINES 个；floor 历史基准包永久保留
+      prune_local_archives
+    else
+      echo "  ERROR: local publish failed"
     fi
   fi
 

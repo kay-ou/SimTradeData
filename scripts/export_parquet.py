@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import logging
+import tempfile
 from pathlib import Path
 
 from simtradedata.utils.paths import DUCKDB_PATH, US_DUCKDB_PATH
@@ -87,6 +88,20 @@ def export_to_parquet(db_path: str, output_dir: str, market: str = "cn") -> None
         writer.close()
 
 
+def export_metadata(db_path: str, output_dir: str, market: str) -> None:
+    destination = Path(output_dir) / "metadata"
+    destination.mkdir(parents=True, exist_ok=True)
+    writer = DuckDBWriter(db_path=db_path)
+    try:
+        with tempfile.TemporaryDirectory(prefix="metadata-", dir=destination.parent) as temporary:
+            stage = Path(temporary)
+            writer._export_metadata(stage, market=market)
+            for path in stage.iterdir():
+                path.replace(destination / path.name)
+    finally:
+        writer.close()
+
+
 def export_delta(
     db_path: str,
     output_dir: str,
@@ -139,6 +154,7 @@ def main():
         "--delta", action="store_true",
         help="Export a delta package instead of a full PTrade parquet tree",
     )
+    parser.add_argument("--metadata-only", action="store_true", help="Refresh only the server metadata snapshot")
     parser.add_argument(
         "--base-version", type=str, default=None,
         help="Base version for delta export, exclusive (YYYY-MM-DD)",
@@ -151,6 +167,8 @@ def main():
         "--base-history-id", help="US history_id from the installed package manifest; required after a same-date scope repair",
     )
     args = parser.parse_args()
+    if args.metadata_only and (args.delta or args.base_version or args.target_version or args.base_history_id):
+        parser.error("--metadata-only cannot be combined with delta options")
 
     if args.delta and not args.base_version:
         parser.error("--base-version is required when --delta is used")
@@ -162,7 +180,9 @@ def main():
     db_path = args.db or _resolve_db(args.market)
     output_dir = args.output or f"data/export/{args.market}"
 
-    if args.delta:
+    if args.metadata_only:
+        export_metadata(db_path, output_dir, args.market)
+    elif args.delta:
         output_dir = args.output or f"data/export/{args.market}-delta"
         export_delta(
             db_path,

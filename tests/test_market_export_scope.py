@@ -12,6 +12,7 @@ from tests.test_check_integrity import create_db
 from scripts.check_integrity import check_integrity
 from scripts.check_integrity import _stock_universe
 from scripts.download import run_lifecycle_sync
+from scripts.export_parquet import export_metadata
 
 
 def seed_legacy_financial(writer):
@@ -77,6 +78,30 @@ def test_invalid_export_scope_is_rejected(monkeypatch):
     monkeypatch.setenv("SIMTRADE_DATA_INCLUDE_FUNDAMENTALS", "invalid")
     with pytest.raises(ValueError, match="must be 0 or 1"):
         include_fundamentals()
+
+
+def test_metadata_refresh_preserves_market_snapshot_and_skips_financials(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMTRADE_DATA_INCLUDE_FUNDAMENTALS", "0")
+    database = tmp_path / "cn.duckdb"
+    _seed_delta_db(database)
+    writer = DuckDBWriter(str(database))
+    try:
+        seed_legacy_financial(writer)
+        writer.conn.execute("INSERT INTO benchmark (date,close) VALUES ('2005-05-09',10)")
+    finally:
+        writer.close()
+    output = tmp_path / "snapshot"
+    (output / "stocks").mkdir(parents=True)
+    (output / "stocks/existing.parquet").write_bytes(b"existing price snapshot")
+    (output / "manifest.json").write_text('{"version":"old-baseline"}')
+    export_metadata(str(database), str(output), "cn")
+    assert (output / "stocks/existing.parquet").read_bytes() == b"existing price snapshot"
+    assert json.loads((output / "manifest.json").read_text())["version"] == "old-baseline"
+    assert not (output / "fundamentals").exists()
+    benchmark = pd.read_parquet(output / "metadata/benchmark.parquet")
+    assert str(benchmark.date.min())[:10] == "2005-05-09"
+    assert (output / "metadata/stock_metadata.parquet").exists()
+    assert (output / "metadata/trade_days.parquet").exists()
 
 
 def test_export_stubs_do_not_create_active_equities(tmp_path):

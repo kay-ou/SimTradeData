@@ -43,6 +43,11 @@ INTEGRITY_STRICT=1
 
 For COS publishing, use `PUBLISH_TARGETS=cos` and provide the bucket, region,
 key prefix, and credentials.
+The existing `/etc/simtradedata.env` also owns download and export scope.
+Hosts whose external pipeline supplies valuation, exrights and metadata set
+`SIMTRADE_DATA_DOWNLOAD_SOURCE=tdx` and `SIMTRADE_DATA_INCLUDE_FUNDAMENTALS=0`
+there. This skips quarterly downloads, export and derived ROA while retaining
+the external daily valuation fields. Preserve host configuration on upgrades.
 
 `INTEGRITY_STRICT` must be `1`; disabling validation is rejected before work
 starts. Update errors may preserve useful local records, but unresolved errors
@@ -55,10 +60,22 @@ GitHub Releases and COS use the same exported Parquet snapshot but have differen
 distribution roles:
 
 - GitHub publishes full baseline archives only.
-- COS publishes the baseline and, when the existing COS version can be advanced,
+- Direct COS release commands publish the baseline and, when the existing COS version can be advanced,
   a delta archive indexed by `releases.json`.
 
-The COS release is deliberately fail-closed. Before any upload, the publisher
+The scheduled `PUBLISH_TARGETS=cos` daily job instead follows the monthly
+baseline rule: the first verified new trading session of each month publishes
+a baseline; later sessions publish deltas only. A failed upload does not record
+a local success. Delta-only publication uploads the archive before indexing it,
+requires an existing COS release and an exact verified range, and fails on busy,
+fallback or invalid manifests without publishing a baseline. The last good
+release remains available. Manual `release_data.sh` without `--delta-only`
+remains the explicit initial-install or recovery baseline path.
+Delta-only jobs refresh the existing server metadata snapshot (including the
+benchmark) through `export_parquet.py --metadata-only`; they do not rebuild the
+per-symbol price snapshot or package a full baseline.
+
+The baseline COS release is deliberately fail-closed. Before any upload, the publisher
 must read and validate the existing index, reject malformed JSON or invalid
 dates, and stop if the remote version is newer than the local version. A valid
 delta is uploaded without indexing it first; the baseline archive and its index

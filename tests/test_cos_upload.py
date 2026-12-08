@@ -631,6 +631,7 @@ def test_releases_index_trims_per_market_and_release_type(monkeypatch):
 def test_release_data_publishes_cos_delta_before_baseline():
     release_script = Path(__file__).resolve().parents[1] / "scripts" / "release_data.sh"
     source = release_script.read_text(encoding="utf-8")
+    market_source = source[source.index("release_market() {"):]
 
     lookup = '--print-latest-version --market "$market"'
     export = 'scripts/api_export_delta.py --market "$market" --last-sync "$cos_base_version"'
@@ -639,7 +640,7 @@ def test_release_data_publishes_cos_delta_before_baseline():
     baseline_upload = '--file "$archive"'
 
     assert lookup in source
-    assert source.index(lookup) < source.index('"$PYTHON" scripts/export_parquet.py')
+    assert market_source.index(lookup) < market_source.index('"$PYTHON" scripts/export_parquet.py')
     assert export in source
     assert 'tar -xOf "$delta_archive" manifest.json' in source
     assert delta_name in source
@@ -647,7 +648,7 @@ def test_release_data_publishes_cos_delta_before_baseline():
     assert "fallback_to_baseline" in source
     assert "pipeline_busy" in source
     assert 'manifest.get("tables")' in source
-    assert source.index(delta_upload) < source.index(baseline_upload)
+    assert market_source.index(delta_upload) < market_source.index(baseline_upload)
     assert 'local checksum="$archive_dir/${tag}.sha256"' in source
     assert "digest = hashlib.sha256()" in source
     assert 'gh release upload "$tag" "$archive" "$checksum" --clobber' in source
@@ -655,7 +656,7 @@ def test_release_data_publishes_cos_delta_before_baseline():
 
 
 def _write_executable(path: Path, source: str) -> None:
-    path.write_text(textwrap.dedent(source).lstrip("\n"))
+    path.write_text(textwrap.dedent(source).lstrip(), encoding="utf-8", newline="\n")
     path.chmod(0o755)
 
 
@@ -680,6 +681,7 @@ def _run_release_script(
     lookup_mode: str = "success",
     delta_index_mode: str = "success",
     prune_mode: str = "success",
+    delta_only: bool = False,
 ):
     project = tmp_path / "project"
     scripts = project / "scripts"
@@ -688,7 +690,11 @@ def _run_release_script(
     bin_dir.mkdir()
     source_script = Path(__file__).resolve().parents[1] / "scripts" / "release_data.sh"
     release_script = scripts / "release_data.sh"
-    release_script.write_text(source_script.read_text(encoding="utf-8"), encoding="utf-8")
+    release_source = source_script.read_text(encoding="utf-8")
+    if os.name == "nt":
+        # Git Bash resolves mktemp.exe before an extensionless PATH stub.
+        release_source = release_source.replace("set -euo pipefail", 'set -euo pipefail\nmktemp() { bash "$HARNESS_MKTEMP" "$@"; }', 1)
+    release_script.write_text(release_source, encoding="utf-8", newline="\n")
 
     _write_executable(
         bin_dir / "fake-python",
@@ -740,6 +746,10 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
           fi
           exit 2
         fi
+        if [[ "${SIMTRADE_TEST_WINDOWS:-}" == "1" && "$1" == "-c" ]]; then
+          code=$(printf '%s' "$2" | sed 's|/c/|C:/|g')
+          set -- -c "$code" "${@:3}"
+        fi
         exec "$REAL_PYTHON" "$@"
         """,
     )
@@ -755,11 +765,25 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
         fi
         if [[ "$script" == "scripts/export_parquet.py" ]]; then
           market=""
+          metadata_only=false
           while [[ $# -gt 0 ]]; do
-            if [[ "$1" == "--market" ]]; then market="$2"; shift 2; else shift; fi
+            if [[ "$1" == "--market" ]]; then market="$2"; shift 2; elif [[ "$1" == "--metadata-only" ]]; then metadata_only=true; shift; else shift; fi
           done
+          if $metadata_only; then
+            mkdir -p "$PWD/data/export/$market/metadata"
+            printf 'benchmark' > "$PWD/data/export/$market/metadata/benchmark.parquet"
+            exit 0
+          fi
           mkdir -p "$PWD/data/export/$market"
           printf '{"market":"%s","version":"%s"}\n' "$market" "$LOCAL_VERSION" > "$PWD/data/export/$market/manifest.json"
+          exit 0
+        fi
+        if [[ "$script" == "scripts/check_integrity.py" ]]; then
+          output=""
+          while [[ $# -gt 0 ]]; do
+            if [[ "$1" == "--json-output" ]]; then output="$2"; shift 2; else shift; fi
+          done
+          printf '{"status":"pass","target_date":"%s"}\n' "$LOCAL_VERSION" > "$output"
           exit 0
         fi
         if [[ "$script" == "scripts/api_export_delta.py" ]]; then
@@ -779,6 +803,8 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
             printf '%s\n' '{"package_format":"simtradedata_api_delta_v1","market":"cn","from_version":"2026-07-11","to_version":"2026-07-10","up_to_date":false,"fallback_to_baseline":false,"pipeline_busy":false,"tables":[{"table":"stocks"}]}' > "$package/manifest.json"
           elif [[ "$DELTA_MODE" == "fallback" ]]; then
             printf '%s\n' '{"market":"cn","from_version":"2026-07-09","to_version":"2026-07-10","up_to_date":false,"fallback_to_baseline":true,"pipeline_busy":false,"tables":[]}' > "$package/manifest.json"
+          elif [[ "$DELTA_MODE" == "busy" ]]; then
+            printf '%s\n' '{"market":"cn","from_version":"2026-07-09","to_version":null,"pipeline_busy":true,"tables":[]}' > "$package/manifest.json"
           else
             printf '%s\n' 'not-json' > "$package/manifest.json"
           fi
@@ -808,11 +834,16 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
 
     upload_log = tmp_path / "uploads.log"
     mktemp_log = tmp_path / "mktemp.log"
+    def shell_path(path):
+        value = str(path).replace("\\", "/")
+        return "/" + value[0].lower() + value[2:] if os.name == "nt" else value
+
+    bash = r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash"
     env = {
         **os.environ,
-        "PATH": f"{bin_dir}:/usr/bin:/bin",
-        "PYTHON": str(bin_dir / "python-stub"),
-        "COS_UPLOAD_PYTHON": str(bin_dir / "fake-python"),
+        "PATH": f"{shell_path(bin_dir)}:/usr/bin:/bin",
+        "PYTHON": shell_path(bin_dir / "python-stub"),
+        "COS_UPLOAD_PYTHON": shell_path(bin_dir / "fake-python"),
         "COS_SECRET_ID": "sid",
         "COS_SECRET_KEY": "skey",
         "FAKE_BASE_VERSION": base_version,
@@ -821,17 +852,19 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
         "BASELINE_MODE": baseline_mode,
         "LOOKUP_MODE": lookup_mode,
         "DELTA_INDEX_MODE": delta_index_mode,
-        "UPLOAD_LOG": str(upload_log),
-        "MKTEMP_LOG": str(mktemp_log),
-        "PRUNE_LOG": str(tmp_path / "prune.log"),
+        "UPLOAD_LOG": shell_path(upload_log),
+        "MKTEMP_LOG": shell_path(mktemp_log),
+        "PRUNE_LOG": shell_path(tmp_path / "prune.log"),
         "PRUNE_MODE": prune_mode,
-        "HARNESS_TMP": str(tmp_path),
-        "REAL_PYTHON": sys.executable,
+        "HARNESS_TMP": shell_path(tmp_path),
+        "HARNESS_MKTEMP": shell_path(bin_dir / "mktemp"),
+        "REAL_PYTHON": shell_path(sys.executable),
+        "SIMTRADE_TEST_WINDOWS": "1" if os.name == "nt" else "0",
     }
     result = subprocess.run(
         [
-            "bash",
-            str(release_script),
+            bash,
+            shell_path(release_script),
             "--market",
             "cn",
             "--publish-targets",
@@ -841,7 +874,8 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
             "--cos-region",
             "region",
             "--local-release-dir",
-            str(tmp_path / "local"),
+            shell_path(tmp_path / "local"),
+            *(["--delta-only"] if delta_only else []),
         ],
         env=env,
         text=True,

@@ -48,6 +48,18 @@ DISK_ALERT_PERCENT="${DISK_ALERT_PERCENT:-85}"
 DOWNLOAD_ATTEMPTS="${DOWNLOAD_ATTEMPTS:-1}"
 RETRY_INTERVAL_SECONDS="${RETRY_INTERVAL_SECONDS:-1800}"
 INTEGRITY_STRICT="${INTEGRITY_STRICT:-1}"
+SIMTRADE_DATA_DOWNLOAD_SOURCE="${SIMTRADE_DATA_DOWNLOAD_SOURCE:-all}"
+SIMTRADE_DATA_INCLUDE_FUNDAMENTALS="${SIMTRADE_DATA_INCLUDE_FUNDAMENTALS:-1}"
+export SIMTRADE_DATA_DOWNLOAD_SOURCE SIMTRADE_DATA_INCLUDE_FUNDAMENTALS
+
+case "$SIMTRADE_DATA_DOWNLOAD_SOURCE" in
+  all|tdx|mootdx|baostock|etf) ;;
+  *) echo "ERROR: invalid SIMTRADE_DATA_DOWNLOAD_SOURCE"; exit 1 ;;
+esac
+if [[ "$SIMTRADE_DATA_INCLUDE_FUNDAMENTALS" != "0" && "$SIMTRADE_DATA_INCLUDE_FUNDAMENTALS" != "1" ]]; then
+  echo "ERROR: SIMTRADE_DATA_INCLUDE_FUNDAMENTALS must be 0 or 1"
+  exit 1
+fi
 
 if [[ "$MARKET" != "cn" && "$MARKET" != "us" ]]; then
   echo "ERROR: MARKET must be cn or us"
@@ -99,7 +111,8 @@ alert() {
 cleanup() {
   find "$LOG_DIR" -name "*.log" -mtime "+$LOG_RETENTION_DAYS" -delete 2>/dev/null || true
   local release_dir="${LOCAL_RELEASE_DIR:-$SIMTRADE_DATA_DIR/data/releases}"
-  ls -1 "$release_dir"/data-"$MARKET"-*.tar.gz 2>/dev/null | sort \
+  find "$release_dir" -maxdepth 1 -name "data-${MARKET}-*.tar.gz" \
+    ! -name '*-delta.tar.gz' ! -name '*-floor-*' 2>/dev/null | sort \
     | head -n -"$LOCAL_RELEASE_KEEP" | xargs -r rm -f
   rm -f "$SIMTRADE_DATA_DIR/data/downloads/hsjday.zip"
 }
@@ -171,6 +184,11 @@ get_released_version() {
     base="$(basename "$file")"
     version="${base#data-$market-}"
     version="${version%.tar.gz}"
+    if [[ "$version" == *-to-*-delta ]]; then
+      version="${version##*-to-}"
+      version="${version%-delta}"
+    fi
+    [[ "$version" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
     if [[ -z "$latest" || "$version" > "$latest" ]]; then
       latest="$version"
     fi
@@ -281,8 +299,26 @@ if [[ "$PRE_RELEASE_INTEGRITY_OK" != "1" ]]; then
 fi
 
 # 5. Run release pipeline (export + package + publish)
+DELTA_ONLY=0
+if [[ "$PUBLISH_TARGETS" == "cos" ]]; then
+  BASELINE_VERSION=""
+  shopt -s nullglob
+  for baseline in "${LOCAL_RELEASE_DIR:-$SIMTRADE_DATA_DIR/data/releases}"/data-"$MARKET"-????-??-??.tar.gz; do
+    baseline_version="${baseline##*/data-$MARKET-}"
+    baseline_version="${baseline_version%.tar.gz}"
+    if [[ "$baseline_version" > "$BASELINE_VERSION" ]]; then BASELINE_VERSION="$baseline_version"; fi
+  done
+  shopt -u nullglob
+  if [[ "${BASELINE_VERSION:0:7}" == "${NEW_VERSION:0:7}" ]]; then
+    DELTA_ONLY=1
+    log "Monthly baseline already published: $BASELINE_VERSION; publishing delta only"
+  else
+    log "Publishing the first verified baseline of ${NEW_VERSION:0:7}"
+  fi
+fi
 log "--- Running release_data.sh ---"
 RELEASE_ARGS="--market $MARKET --publish-targets $PUBLISH_TARGETS"
+if [[ "$DELTA_ONLY" == "1" ]]; then RELEASE_ARGS="$RELEASE_ARGS --delta-only"; fi
 if [[ "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
   if [[ -n "$COS_BUCKET" ]]; then RELEASE_ARGS="$RELEASE_ARGS --cos-bucket $COS_BUCKET"; fi
   if [[ -n "$COS_REGION" ]]; then RELEASE_ARGS="$RELEASE_ARGS --cos-region $COS_REGION"; fi
@@ -300,7 +336,14 @@ fi
 
 # 6. Freshness gate: verify exported manifest version matches DB
 MANIFEST_FILE="$SIMTRADE_DATA_DIR/data/export/$MARKET/manifest.json"
-if [[ -f "$MANIFEST_FILE" ]]; then
+if [[ "$DELTA_ONLY" == "1" ]]; then
+  if [[ "$(get_released_version "$MARKET")" != "$NEW_VERSION" ]]; then
+    alert "Freshness FAILED: published delta does not match db=$NEW_VERSION"
+    cleanup
+    exit 1
+  fi
+  log "Delta freshness verified: $NEW_VERSION"
+elif [[ -f "$MANIFEST_FILE" ]]; then
   MANIFEST_VERSION=$("$PYTHON" -c "import json; print(json.load(open('$MANIFEST_FILE')).get('version',''))")
   if [[ "$MANIFEST_VERSION" != "$NEW_VERSION" ]]; then
     alert "Freshness FAILED: manifest=${MANIFEST_VERSION}, db=${NEW_VERSION}"
@@ -317,11 +360,15 @@ fi
 if [[ "$INTEGRITY_STRICT" == "1" ]]; then
   INTEGRITY_REPORT="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_${MARKET}_post_release_integrity.json"
   log "--- Running post-release integrity gate ---"
+  INTEGRITY_EXPORT_ARGS=()
+  if [[ "$DELTA_ONLY" != "1" ]]; then
+    INTEGRITY_EXPORT_ARGS=(--export-dir "$SIMTRADE_DATA_DIR/data/export/$MARKET")
+  fi
   if ! "$PYTHON" scripts/check_integrity.py \
     --db-path "$DUCKDB_FILE" \
     --market "$MARKET" \
     --target-date "$NEW_VERSION" \
-    --export-dir "$SIMTRADE_DATA_DIR/data/export/$MARKET" \
+    "${INTEGRITY_EXPORT_ARGS[@]}" \
     --json-output "$INTEGRITY_REPORT" \
     --strict; then
     alert "post-release integrity gate failed (report: $INTEGRITY_REPORT)"

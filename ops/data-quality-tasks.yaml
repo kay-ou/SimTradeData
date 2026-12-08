@@ -36,7 +36,7 @@ tasks:
   - id: daily_cn_data
     name: CN daily data refresh
     level: daily
-    quality_goal: Publish only fresh CN market and valuation data that passes integrity gates.
+    quality_goal: Publish only fresh verified CN data; COS daily jobs publish the first baseline each month and deltas thereafter.
     owner: SimTradeData
     schedule: Mon..Fri 22:30 Asia/Shanghai
     trigger: systemd timer

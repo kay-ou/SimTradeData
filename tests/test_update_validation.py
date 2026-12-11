@@ -49,6 +49,34 @@ def test_partial_daily_scope_does_not_require_unrelated_stock_or_valuation(tmp_p
     assert validation.require_updates(tmp_path, [scope(symbols=['000001.SZ'])])['status'] == 'pass'
 
 
+@pytest.mark.parametrize('missing, expected', [('2026-12-01', 0), ('2026-12-02', 1)])
+def test_delta_acceptance_checks_new_days_without_rechecking_baseline(tmp_path, monkeypatch, missing, expected):
+    database(tmp_path, missing=('000001.SZ',missing))
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("INSERT INTO stock_metadata(symbol,security_type) VALUES ('159503.SZ','2')")
+        writer.conn.execute("INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) VALUES ('159503.SZ','2026-12-01',1,1,1,1,100,100)")
+    observed = []
+    original = validation.require_updates
+    def require(root, scopes):
+        observed.extend(scopes)
+        return original(root, [item for item in scopes if item['dataset']=='daily'])
+    monkeypatch.setattr(validation, 'require_updates', require)
+    monkeypatch.setattr('sys.argv', ['validation', '--data-dir', str(tmp_path), '--market', 'cn', '--last-sync', '2026-12-01'])
+    assert validation.main() == expected
+    assert [item['dataset'] for item in observed] == ['integrity', 'daily', 'valuation', 'benchmark', 'stock_status']
+    assert all(item['start_date']=='2026-12-02' and item['end_date']=='2026-12-04' for item in observed[1:])
+    assert observed[1]['symbols'] == ['000001.SZ', '600000.SS']
+    assert observed[2]['symbols'] == observed[1]['symbols']
+
+
+@pytest.mark.parametrize('base', ['bad-date', '2026-12-04', '2026-12-05'])
+def test_delta_acceptance_rejects_invalid_or_nonadvancing_base(tmp_path, monkeypatch, base):
+    monkeypatch.setattr('sys.argv', ['validation', '--data-dir', str(tmp_path), '--market', 'cn', '--last-sync', base])
+    with pytest.raises(SystemExit) as error:
+        validation.main()
+    assert error.value.code == 2
+
+
 def test_stock_etf_daily_scope_does_not_validate_unrequested_index_rows(tmp_path):
     database(tmp_path)
     with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
@@ -57,6 +85,23 @@ def test_stock_etf_daily_scope_does_not_validate_unrequested_index_rows(tmp_path
     report = validation.validate_updates(tmp_path, [scope(symbols=['000013.SS'])])
     assert report['status'] == 'fail'
     assert any(row['unit']=='daily_quality' for row in report['failed_units'])
+
+
+def test_large_daily_scope_checks_every_batch_and_preserves_tail_failures(tmp_path):
+    database(tmp_path)
+    symbols = [f'600{i:03d}.SS' for i in range(1, 131)]
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        for symbol in symbols:
+            writer.conn.execute("INSERT INTO stock_metadata(symbol,listed_date) VALUES (?,'2026-12-01')", [symbol])
+            for day in ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04']:
+                writer.conn.execute('INSERT INTO stocks(symbol,date,open,high,low,close,volume,money) VALUES (?,?,1,1.1,.9,1,100,100)', [symbol, day])
+    assert validation.require_updates(tmp_path, [scope(symbols=symbols)])['status'] == 'pass'
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("DELETE FROM stocks WHERE symbol=? AND date='2026-12-03'", [symbols[-1]])
+    report = validation.validate_updates(tmp_path, [scope(symbols=symbols)])
+    assert report['status'] == 'fail'
+    failures = [row for row in report['failed_units'] if row['unit'] == symbols[-1]]
+    assert len(failures) == 1 and '2026-12-03' in failures[0]['detail']
 
 
 def test_confirmed_exit_and_halt_are_excluded_without_inventing_prices(tmp_path):

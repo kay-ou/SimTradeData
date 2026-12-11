@@ -1,7 +1,7 @@
 """Read-only acceptance checks shared by update and publication entry points."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import uuid
@@ -154,6 +154,12 @@ def _daily_gaps(conn, table, market, start, end, symbols, data_dir, database, ex
         symbols = _daily_symbols(conn, market, end) if table == 'stocks' else _stock_universe(conn, market, end)[0]
     if not symbols:
         return [{'unit': table, 'detail': '没有可验收的证券池'}]
+    if len(symbols) > 128:
+        gaps = []
+        for offset in range(0, len(symbols), 128):
+            gaps.extend(_daily_gaps(conn, table, market, start, end, symbols[offset:offset + 128],
+                                    data_dir, database, expected_dates=days))
+        return gaps
     tables = {row[0] for row in conn.execute('SHOW TABLES').fetchall()}
     lifecycle = ''
     join = ''
@@ -171,12 +177,16 @@ def _daily_gaps(conn, table, market, start, end, symbols, data_dir, database, ex
         expected AS (SELECT w.symbol,t.date FROM wanted w {join}
         JOIN (SELECT unnest(?::DATE[]) date) t ON TRUE WHERE TRUE {lifecycle})
         SELECT e.symbol,COUNT(*),MIN(e.date),MAX(e.date) FROM expected e
-        LEFT JOIN {table} s ON s.symbol=e.symbol AND s.date=e.date
+        LEFT JOIN (SELECT symbol,date FROM {table}
+                   WHERE symbol IN (SELECT symbol FROM wanted) AND date BETWEEN ? AND ?) s
+            ON s.symbol=e.symbol AND s.date=e.date
         WHERE s.symbol IS NULL {halt} GROUP BY e.symbol ORDER BY e.symbol
-    """, [symbols, days]).fetchall()
+    """, [symbols, days, start, end]).fetchall()
     unknown = {}
     if join and 'listed_date' in columns:
-        bounds = conn.execute(f"SELECT s.symbol,MIN(s.date) FROM {table} s LEFT JOIN stock_metadata m ON m.symbol=s.symbol WHERE TRY_CAST(m.listed_date AS DATE) IS NULL GROUP BY s.symbol").fetchall()
+        bounds = conn.execute(f"""SELECT s.symbol,MIN(s.date) FROM {table} s
+            LEFT JOIN stock_metadata m ON m.symbol=s.symbol WHERE TRY_CAST(m.listed_date AS DATE) IS NULL
+            AND s.symbol IN (SELECT unnest(?::VARCHAR[])) GROUP BY s.symbol""", [symbols]).fetchall()
         unknown = {symbol:str(first) for symbol,first in bounds if first and str(first)>start}
     unknown_exit = set()
     if join and {'listing_status', 'de_listed_date'} <= columns:
@@ -402,9 +412,29 @@ def main():
     parser.add_argument('--data-dir', required=True, type=Path)
     parser.add_argument('--market', choices=['cn','us'], required=True)
     parser.add_argument('--export-dir')
+    parser.add_argument('--last-sync', type=date.fromisoformat)
     args = parser.parse_args()
     scopes = [{'dataset':'integrity', 'market':args.market, 'export_dir':args.export_dir}]
-    if args.market == 'cn':
+    if args.last_sync is not None:
+        end = completed_session(args.market)
+        if args.last_sync.isoformat() >= end:
+            parser.error('--last-sync must precede the completed session')
+        start = (args.last_sync + timedelta(days=1)).isoformat()
+        datasets = ['daily', 'valuation', 'benchmark', 'stock_status'] if args.market == 'cn' else ['daily', 'benchmark']
+        scopes.extend({'dataset':dataset, 'market':args.market, 'start_date':start, 'end_date':end}
+                      for dataset in datasets)
+        if args.market == 'cn':
+            from simtradedata.writers.duckdb_writer import cn_stock_filter_sql
+            with duckdb.connect(str(args.data_dir / 'cn.duckdb'), read_only=True) as conn:
+                symbols = [row[0] for row in conn.execute(f'''SELECT symbol FROM
+                    (SELECT symbol FROM stock_metadata UNION SELECT symbol FROM stocks) universe
+                    WHERE {cn_stock_filter_sql('universe.symbol')} ORDER BY symbol''').fetchall()]
+            if not symbols:
+                parser.error('CN delta has no stock symbols to validate')
+            for scope in scopes:
+                if scope['dataset'] in {'daily', 'valuation'}:
+                    scope['symbols'] = symbols
+    elif args.market == 'cn':
         scopes.append({'dataset':'daily', 'start_date':'2015-01-01'})
         if (args.data_dir / 'etf_research/manifest.json').exists():
             scopes.append({'dataset':'etf_research', 'start_date':'2013-01-01'})

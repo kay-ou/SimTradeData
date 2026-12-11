@@ -36,6 +36,9 @@ def test_daily_delta_does_not_export_or_publish_baseline(tmp_path):
     assert (tmp_path / "project/data/export/cn/metadata/benchmark.parquet").exists()
     assert (tmp_path / "local/data-cn-2026-07-09-to-2026-07-10-delta.tar.gz").exists()
     assert not temporary.exists()
+    calls = (tmp_path / 'project/validation-calls.log').read_text().splitlines()
+    assert len(calls) == 1
+    assert '--last-sync 2026-07-09' in calls[0]
 
 
 @pytest.mark.parametrize("mode", ["fallback", "busy", "invalid-date", "equal-date", "reversed-date", "invalid-json"])

@@ -761,6 +761,7 @@ print("|".join((tag, "delta" if delta else "baseline", m.get("from_version", "")
         script="$1"
         shift
         if [[ "$script" == "-m" && "${1:-}" == "simtradedata.update_validation" ]]; then
+          printf '%s\n' "$*" >> "$PWD/validation-calls.log"
           exit 0
         fi
         if [[ "$script" == "scripts/export_parquet.py" ]]; then

@@ -150,6 +150,7 @@ release_cos_delta() {
     echo "ERROR: delta-only publishing requires an existing COS baseline"
     return 1
   fi
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$market" --last-sync "$base_version" || return 1
   local archive_dir
   archive_dir=$(mktemp -d "/tmp/data-${market}-delta.XXXXXX")
   trap 'rm -rf "$archive_dir"' RETURN EXIT
@@ -423,11 +424,11 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
 
 # ── Main ─────────────────────────────────────────────────────────────
 cd "$PROJECT_ROOT"
-if [[ "$MARKET" == "all" ]]; then
+if ! $DELTA_ONLY && [[ "$MARKET" == "all" ]]; then
   for validation_market in cn us; do
     "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$validation_market"
   done
-else
+elif ! $DELTA_ONLY; then
   "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$MARKET"
 fi
 if [ "$MARKET" = "all" ]; then

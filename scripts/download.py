@@ -217,6 +217,7 @@ def run_lifecycle_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
     from datetime import date, timedelta
     import pandas as pd
     from simtradedata.fetchers.baostock_fetcher import BaoStockFetcher
+    from scripts.check_integrity import _is_cn_symbol
 
     writer = DuckDBWriter(db_path=db_path)
     try:
@@ -226,6 +227,16 @@ def run_lifecycle_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
         cutoff = (date.fromisoformat(target) - timedelta(days=14)).strftime("%Y%m%d")
         rows = writer.conn.execute("SELECT symbols FROM stock_status WHERE status_type='DELISTING' AND date>=?", [cutoff]).fetchall()
         symbols = {symbol for row in rows for symbol in json.loads(row[0])}
+        # Renamed/retired codes may never appear in Redis DELISTING snapshots.
+        # Old or missing bars only select candidates; BaoStock must confirm exit.
+        rows = writer.conn.execute("""
+            SELECT m.symbol FROM stock_metadata m
+            LEFT JOIN (SELECT symbol, MAX(date) AS last_date FROM stocks GROUP BY symbol) s
+                ON s.symbol=m.symbol
+            WHERE (m.de_listed_date IS NULL OR CAST(m.de_listed_date AS DATE) > ?::DATE)
+                AND (s.last_date IS NULL OR s.last_date < ?::DATE)
+        """, [target, (date.fromisoformat(target) - timedelta(days=14)).isoformat()]).fetchall()
+        symbols.update(row[0] for row in rows if _is_cn_symbol(row[0]))
         for symbol in sorted(symbols):
             previous = writer.conn.execute("SELECT de_listed_date FROM stock_metadata WHERE symbol=?", [symbol]).fetchone()
             if previous and previous[0] and str(previous[0])[:10] <= target:

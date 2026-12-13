@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from scripts.download import run_lifecycle_sync
+from scripts.check_integrity import _active_cn_symbols
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
 
@@ -65,6 +66,20 @@ def test_verified_exit_is_not_queried_again(tmp_path, monkeypatch):
     calls = mock_basic(monkeypatch, [])
     assert run_lifecycle_sync(str(path))
     assert calls == []
+
+
+def test_metadata_reset_is_reverified_before_active_universe_checks(tmp_path, monkeypatch):
+    path = tmp_path / "cn.duckdb"
+    seed_database(path)
+    calls = mock_basic(monkeypatch, [{"status": "0", "outDate": "2019-12-16", "type": "1"}])
+    for _ in range(2):
+        with duckdb.connect(str(path)) as conn:
+            conn.execute("UPDATE stock_metadata SET de_listed_date='2900-01-01' WHERE symbol='000043.SZ'")
+            assert "000043.SZ" in _active_cn_symbols(conn, "2026-12-11")[0]
+        assert run_lifecycle_sync(str(path))
+        with duckdb.connect(str(path), read_only=True) as conn:
+            assert _active_cn_symbols(conn, "2026-12-11")[0] == ["001914.SZ"]
+    assert calls == ["000043.SZ", "000043.SZ"]
 
 
 @pytest.mark.parametrize("records,success", [

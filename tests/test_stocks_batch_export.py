@@ -174,6 +174,22 @@ def test_metadata_name_cleanup_preserves_other_source_fields():
             "贵州茅台", "2001-08-27", "1", '{"ZJHHY":[]}')
 
 
+def test_cn_stock_coverage_preserves_classification_and_all_history():
+    import datetime as dt
+    with DuckDBWriter(":memory:") as writer:
+        writer.conn.execute("""INSERT INTO stock_metadata(symbol,security_type) VALUES
+            ('000001.SZ','2'), ('899001.SZ','1'), ('589000.SS','fund'), ('AAPL','stock')""")
+        writer.conn.execute("""INSERT INTO stocks(symbol,date) VALUES
+            ('000001.SZ','1990-01-01'), ('899001.SZ','2005-05-09'),
+            ('899001.SZ','2026-12-11'), ('300001.SZ','2010-01-01'),
+            ('300001.SZ','2026-12-14'), ('600000.SS','2000-01-01'),
+            ('589000.SS','2026-12-15'), ('AAPL','2026-12-16'),
+            ('000300.SS','1980-01-01'), ('159006.SZ','2026-12-17')""")
+        assert writer._stock_coverage("cn") == (dt.date(2000, 1, 1), dt.date(2026, 12, 15), 4)
+        writer.conn.execute("DELETE FROM stocks")
+        assert writer._stock_coverage("cn") == (None, None, 0)
+
+
 def test_full_version_uses_exported_stock_coverage(tmp_path):
     import json
     with DuckDBWriter(":memory:") as writer:

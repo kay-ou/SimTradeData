@@ -80,8 +80,22 @@ def test_invalid_export_scope_is_rejected(monkeypatch):
         include_fundamentals()
 
 
-def test_metadata_refresh_preserves_market_snapshot_and_skips_financials(tmp_path, monkeypatch):
+@pytest.mark.parametrize("memory_limit", [None, "128MB"])
+def test_metadata_refresh_preserves_market_snapshot_and_skips_financials(tmp_path, monkeypatch, memory_limit):
     monkeypatch.setenv("SIMTRADE_DATA_INCLUDE_FUNDAMENTALS", "0")
+    if memory_limit is None:
+        monkeypatch.delenv("SIMTRADE_DUCKDB_MEMORY_LIMIT", raising=False)
+    else:
+        monkeypatch.setenv("SIMTRADE_DUCKDB_MEMORY_LIMIT", memory_limit)
+    original_export = DuckDBWriter._export_metadata
+
+    def bounded_export(writer, stage, market):
+        limit, threads = writer.conn.execute("SELECT current_setting('memory_limit'), current_setting('threads')").fetchone()
+        assert limit == ("953.6 MiB" if memory_limit is None else "122.0 MiB")
+        assert threads == 2
+        original_export(writer, stage, market)
+
+    monkeypatch.setattr(DuckDBWriter, "_export_metadata", bounded_export)
     database = tmp_path / "cn.duckdb"
     _seed_delta_db(database)
     writer = DuckDBWriter(str(database))

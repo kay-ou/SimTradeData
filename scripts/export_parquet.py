@@ -12,6 +12,7 @@ Usage:
 
 import argparse
 import logging
+import os
 import tempfile
 from pathlib import Path
 
@@ -95,6 +96,10 @@ def export_metadata(db_path: str, output_dir: str, market: str) -> None:
     try:
         with tempfile.TemporaryDirectory(prefix="metadata-", dir=destination.parent) as temporary:
             stage = Path(temporary)
+            # The daily service has a 2500MB cgroup limit; leave room for Python
+            # and DuckDB allocations outside its buffer manager.
+            writer.conn.execute("SET memory_limit = ?", [os.environ.get("SIMTRADE_DUCKDB_MEMORY_LIMIT", "1GB")])
+            writer.conn.execute("SET threads = 2")
             writer._export_metadata(stage, market=market)
             for path in stage.iterdir():
                 path.replace(destination / path.name)

@@ -3024,7 +3024,13 @@ class DuckDBWriter:
         self._record_metadata_versions("stock_metadata", None)
 
     def _stock_coverage(self, market: str):
-        predicate = f"WHERE {self._cn_stock_filter_sql('s0.symbol')}" if market == "cn" else "WHERE TRUE"
+        if market == "cn":
+            # Classification depends on the symbol, not each historical bar.
+            return self.conn.execute(f"""SELECT MIN(first_date),MAX(last_date),COUNT(*)
+                FROM (SELECT symbol,MIN(date) AS first_date,MAX(date) AS last_date
+                      FROM stocks GROUP BY symbol) s0
+                WHERE {self._cn_stock_filter_sql('s0.symbol')}""").fetchone()
+        predicate = "WHERE TRUE"
         if market == "us":
             predicate += " " + _us_history_filter("s0.symbol", "s0.date")
         return self.conn.execute(f"""SELECT MIN(s0.date),MAX(s0.date),COUNT(DISTINCT s0.symbol)

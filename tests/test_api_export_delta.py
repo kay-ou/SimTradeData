@@ -44,7 +44,7 @@ def _seed_delta_db(db_path: Path) -> None:
             "bonus_ps": [0.1],
             "dividend": [0.2],
         }))
-        # 官方因子列由客户 redis 同步写入（write_exrights 白名单不含它们）
+        # 官方因子列由外部同步提供（write_exrights 白名单不含它们）。
         writer.conn.execute(
             "UPDATE exrights SET exer_forward_a = 0.9, exer_forward_b = -0.05, "
             "exer_backward_a = 1.1, exer_backward_b = 0.15 WHERE symbol = '000001.SZ'"

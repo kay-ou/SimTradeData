@@ -26,7 +26,7 @@ WSL 中央库应在 WSL 启动管理台，或使用当前服务可访问的共�
 
 ## 查询样本
 
-在自己的 Python 环境安装官方 `longbridge` SDK。本次验证了 SDK 5.7.0 的调用签名。
+在自己的 Python 环境安装官方 `longbridge` SDK。接口调用签名按 SDK 5.7.0 核对。
 下载缓存保存在仓库之外，代码和用户下载的数据分开保存。
 
 ```bash
@@ -46,13 +46,12 @@ US 证券保留 `.US` 后缀，与现有中央 US 库一致。缺失成交额不
 python -m simtradedata.daily_import --database /path/to/central-data/us.duckdb --parquet /path/to/local-cache/us-sample/AAPL.US.parquet --source longbridge --market us
 ```
 
-## 首轮真实验证（2026-12-17）
+## 校验边界
 
-AAPL.US、NVDA.US、SPY.US 各取得 20 条日线；腾讯 700.HK 取得 21 条日线；
-AAPL.US 的 2026-11-30 取得 390 条一分钟 K 线，全部通过结构校验。
-与已有 US 中央库比较：AAPL.US 和 NVDA.US 各匹配 20 条，收盘价全部一致，
-部分开高低及成交量有差异；中央库这 40 条成交额均为 NULL，不能据此验证来源成交额。
-中央库未找到 SPY.US，其 20 条样本不作为“已对照通过”。未自动覆盖或补写中央库。
+结构校验不等同于独立来源对照。应按自己的已有数据库逐字段检查重叠记录；
+没有本地记录的证券不能视为“已对照通过”，缺失成交额也不能作为来源金额一致的证据。
+价格、成交量和交易时段的差异需分别核查，不能因少量样本一致而自动覆盖历史记录。
+
 实际账号权限、历史额度及可查询范围应逐账号核查，不根据样本推断完整多年历史。
 
 官方历史接口：https://open.longbridge.com/docs/api/list_history_candlesticks.md 。

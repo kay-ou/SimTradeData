@@ -121,16 +121,11 @@ _FUNDAMENTAL_EXPORT_EXTRA_SQL = ",\n                ".join(_FUNDAMENTAL_EXTRA_CO
 # fundamentals enrichment (f.*) when present; fall back to the computed
 # value otherwise.
 #
-# a_floats：客户侧 2026-10 起直接提供平台流通股本（redis a_floats），优先用它；
-# 旧部署没有该列数据时退回「float_value ÷ 当日收盘」派生（引擎用 close × a_floats
-# 现算流通市值，join 的 s.close 与引擎读的市场数据同源，除法与乘法逐行相消）。
-# a_shares：客户侧已停供，导出置 NULL 对齐平台行为（get_fundamentals('a_shares')
-# 返回 NaN），旧口径冻结值会误导策略。
+# a_floats 优先使用日常估值字段；缺失时按 float_value ÷ 当日收盘派生。
+# a_shares 导出为 NULL，避免保留冻结的历史口径值。
 #
-# SIMTRADE_CN_VALUATION_REDIS_ONLY=1（客户云部署开关）：
-# redis 平台直供的估值字段只信 redis——缺口置 NULL，不再用自采 f 数据
-# 现算/兜底。自采值与平台口径不一致（如流通市值），混入会让回测选股
-# 偏离 ptrade 平台。默认关闭，开源部署保持原有 fallback 行为。
+# SIMTRADE_CN_VALUATION_REDIS_ONLY=1 时只使用外部直供估值字段，缺口置 NULL。
+# 默认关闭，保持季度财务数据兜底。
 _TOTAL_SHARES_SQL = "COALESCE(v.total_shares, f.total_shares)"
 
 
@@ -174,9 +169,8 @@ def _stock_adjustment_ctes() -> str:
 def _valuation_enrich_select(market: str = "cn") -> str:
     """估值导出列清单。
 
-    redis_only 开关开启时（客户云部署，与 SIMTRADE_REDIS_AUTHORITATIVE
-    同类但独立控制导出口径），平台直供字段只信 redis，缺口置 NULL。
-    默认关闭：开源部署保持自采 f 数据兜底。
+    redis_only 开关独立控制导出口径：开启时只使用外部直供字段，缺口置 NULL。
+    默认关闭，保留季度财务数据兜底。
     """
     redis_only = os.environ.get("SIMTRADE_CN_VALUATION_REDIS_ONLY", "0") == "1"
 
@@ -205,7 +199,7 @@ def _valuation_enrich_select(market: str = "cn") -> str:
 def _fill_exer_factors(df) -> None:
     """Fill exer_forward_a/b columns on an exrights frame.
 
-    官方因子（客户 redis 同步落库）优先，全行非空即透传；缺列或任一行为
+    外部提供的官方因子优先，全行非空即透传；缺列或任一行为
     NULL 时按 ps 字段自算兜底。因子是累积序列，不能按行混源，所以
     整只股票要么全官方、要么全自算。
     """
@@ -601,8 +595,8 @@ class DuckDBWriter:
     def _migrate_exrights_columns(self) -> None:
         """Add official ex-rights factor columns when upgrading DBs.
 
-        Filled by the customer index-sync (redis 权威源); NULL elsewhere and
-        the export falls back to computing factors from the ps columns.
+        External synchronization may populate these columns. Otherwise the
+        export falls back to computing factors from the ps columns.
         """
         columns = self.conn.execute("""
             SELECT column_name FROM information_schema.columns
@@ -1776,8 +1770,7 @@ class DuckDBWriter:
         self._validate_export_directory(output_path)
 
         # Guardrail: cap DuckDB memory so oversized queries spill to disk
-        # instead of exhausting the host (the 7GB customer box crashed twice
-        # on the old all-at-once gap-fill materialization).
+        # instead of exhausting the host during gap-fill materialization.
         memory_limit = os.environ.get("SIMTRADE_DUCKDB_MEMORY_LIMIT", "2.5GB")
         self.conn.execute(f"SET memory_limit='{memory_limit}'")
         temp_dir = self.db_path.parent / "tmp_duckdb"
@@ -2635,9 +2628,7 @@ class DuckDBWriter:
         select_columns: str,
         full: bool = False,
     ) -> int:
-        # full=True：全量导出（stock_status 用）。客户 redis 权威部署会重写
-        # 历史状态（ST/HALT/DELISTING），窗口增量到不了客户端，全量 1.7MB
-        # 随 delta 重发可接受。
+        # full=True 用于导出完整状态快照，让历史状态修订也能到达客户端。
         if full:
             rows = self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             if rows:
@@ -2852,9 +2843,8 @@ class DuckDBWriter:
     def _export_stocks_batch(self, output_dir: Path, market: str = "cn", progress_callback=None) -> None:
         """Export all stocks with gap-filling and price limits (batch optimized).
 
-        Gap-fill is materialized in symbol batches to bound peak memory;
-        materializing all ~7600 x ~5200 rows at once exhausted the 7GB
-        customer box (two full-host crashes).
+        Gap-fill is materialized in symbol batches to bound peak memory
+        instead of materializing all symbols at once.
         """
         import time
         t0 = time.time()

@@ -282,8 +282,7 @@ def export_api_delta(
                     table="stock_status",
                     sql=(
                         # DB 中 symbols 存的是 JSON 字符串，导出为 list 与全量包格式对齐。
-                        # 全量导出：客户 redis 权威部署会重写历史状态，窗口增量到不了
-                        # 客户端；全表 zstd 约 1.7MB，随 delta 重发可接受。
+                        # 全量导出状态快照，确保历史状态修订也能到达客户端。
                         "SELECT date, status_type, symbols::JSON::VARCHAR[] AS symbols "
                         "FROM stock_status "
                         "ORDER BY date, status_type"

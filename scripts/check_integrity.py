@@ -46,7 +46,7 @@ CN_STANDARD_PREFIXES = CN_FALLBACK_PREFIXES
 # the deployment history floor.  Audit/change-log tables are intentionally not
 # included: their timestamps describe write history, not released market data.
 # index_constituents and exrights are also exempt: both are fully rewritten
-# daily by the customer-redis index-sync job, whose source data predates the
+# by external synchronization, whose source data can predate the history
 # floor and is not under this pipeline's control.  exrights events before the
 # floor must stay: adjusted-price calculation on post-floor bars needs them.
 # compact=True marks tables that store date as '%Y%m%d' VARCHAR instead of DATE.

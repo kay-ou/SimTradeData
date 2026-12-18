@@ -1,8 +1,8 @@
 """Equivalence tests for the batched _export_stocks_batch.
 
 The batched implementation must produce byte-identical per-symbol output
-to the previous all-at-once materialization (which exhausted the 7GB
-customer box). The reference SQL below is the pre-batching implementation.
+to the previous all-at-once materialization. The reference SQL below is
+the pre-batching implementation.
 """
 
 import pandas as pd

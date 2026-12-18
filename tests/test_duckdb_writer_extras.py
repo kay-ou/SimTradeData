@@ -167,7 +167,7 @@ class TestValuationDailyFields:
         assert row1["roe"] == pytest.approx(15.0)  # daily wins over quarterly
         assert row1["naps"] == pytest.approx(8.0)  # real naps over close/pb
         assert row1["total_shares"] == pytest.approx(1000.0)
-        # a_shares 客户侧已停供：导出置 NULL 对齐平台，旧口径冻结值会误导策略
+        # a_shares 导出为 NULL，避免冻结的历史值影响策略。
         assert pd.isna(row1["a_shares"])
         assert row1["float_value"] == pytest.approx(5000.0)  # daily value over computed
         assert row1["total_value"] == pytest.approx(10000.0)

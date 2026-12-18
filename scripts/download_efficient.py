@@ -195,9 +195,7 @@ class EfficientBaoStockDownloader:
                 self.status_cache[symbol] = split_data["status"]
 
 
-            # Download dividend (ex-rights) data. 客户 redis 权威部署跳过：
-            # exrights 由 index-sync 全量覆盖，东财写入会被次日同步抹掉且
-            # 混入无官方因子的行。
+            # 外部来源负责 exrights 时跳过下载，避免混入无官方因子的行。
             if os.environ.get("SIMTRADE_REDIS_AUTHORITATIVE") != "1":
                 try:
                     start_year = int(start_date[:4])
@@ -302,7 +300,7 @@ class EfficientBaoStockDownloader:
         - For each date, collect all symbols that are ST
         - For each date, collect all symbols that are HALT (tradestatus=0)
         """
-        # 客户 redis 权威部署：stock_status 由 index-sync 覆盖，跳过东财口径写入
+        # 外部来源负责 stock_status 时，跳过其他来源的状态写入。
         if os.environ.get("SIMTRADE_REDIS_AUTHORITATIVE") == "1":
             return
         if not self.status_cache:
@@ -355,7 +353,7 @@ class EfficientBaoStockDownloader:
 
     def refresh_daily_stock_status(self, target_date: str) -> None:
         """Refresh target-day ST/HALT status from BaoStock's daily stock pool."""
-        # 客户 redis 权威部署：stock_status 由 index-sync 覆盖，跳过东财口径写入
+        # 外部来源负责 stock_status 时，跳过其他来源的状态写入。
         if os.environ.get("SIMTRADE_REDIS_AUTHORITATIVE") == "1":
             return
         from simtradedata.utils.code_utils import convert_to_ptrade_code

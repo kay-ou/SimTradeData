@@ -15,7 +15,8 @@
 | [ETF申赎清单](ETF_PCF_DATA.md) | 深市历史PCF、沪市最新PCF、字段和日期限制 |
 | [Parquet格式](PTRADE_PARQUET_FORMAT.md) | 输出目录、表结构与字段规范 |
 | [运维与开发](OPERATIONS.md) | CI、来源监控、生产发布、DuckDB恢复与性能复测 |
-| [同花顺数据接入](HITHINK_DATA.md) | API Key、批量日线、复权事件及真实核查结果 |
+| [备份与恢复](BACKUP_AND_RECOVERY.md) | 备份范围、一致快照、恢复条件和完整性检查 |
+| [同花顺数据接入](HITHINK_DATA.md) | API Key、批量日线、复权事件及校验边界 |
 | [Longbridge 数据核查](LONGBRIDGE_DATA.md) | 凭据配置、港美股日线及分钟样本、使用边界 |
 | [本地下载与 GitHub 数据包](DATA_DOWNLOAD.md) | 用户凭据、统一中央库、发布来源筛选 |
 
@@ -29,8 +30,6 @@
 - [BaoStock接口参考](reference/baostock_api/BaoStock_API_Reference.md)
 - [QStock接口参考](reference/qstock_api/QStock_API_Reference.md)
 - [原始PTrade需求](archive/requirements/PTrade_API_Requirements_Final.md)
-- [ETF历史核验记录（2026-11-22）](archive/reports/ETF_HISTORY_20261122.md)
-- [ETF集成审查与清理记录（2026-11-28）](archive/reports/ETF_INTEGRATION_REVIEW_20261128.md)
 - [systemd部署模板](../ops/systemd/README.md)
 
 同一主题维护一份详细说明；三种语言的首页只保留上手入口，避免重复命令和覆盖承诺。

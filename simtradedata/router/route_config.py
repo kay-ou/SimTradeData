@@ -16,6 +16,9 @@ DEFAULT_ROUTE_TABLE = {
     "daily_bars": {
         "cn": ["mootdx", "eastmoney", "baostock"],
         "us": ["yfinance"],
+        "hk": ["yfinance"],
+        "tw": ["yfinance"],
+        "de": ["yfinance"],
     },
     "xdxr": {
         "cn": ["mootdx"],
@@ -40,12 +43,19 @@ DEFAULT_ROUTE_TABLE = {
     "stock_list": {
         "cn": ["mootdx"],
         "us": ["yfinance"],
+        "hk": ["yfinance"],
+        "tw": ["yfinance"],
+        "de": ["yfinance"],
     },
     "trade_calendar": {
         "cn": ["baostock"],
     },
     "index_data": {
         "cn": ["baostock"],
+        "us": ["yfinance"],
+        "hk": ["yfinance"],
+        "tw": ["yfinance"],
+        "de": ["yfinance"],
     },
     "realtime_quotes": {
         "cn": ["mootdx"],

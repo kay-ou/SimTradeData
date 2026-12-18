@@ -1,8 +1,8 @@
-[Englisch](README.md) | [Chinesisch](README_zh.md) | Deutsch
+[English](README.md) | [简体中文](README_zh.md) | [繁體中文（台灣）](README_zh-TW.md) | [繁體中文（香港）](README_zh-HK.md) | Deutsch
 
 # SimTradeData
 
-Lokale Backtesting-Daten für [SimTradeLab](https://github.com/kay-ou/SimTradeLab) und SimTradeDesk: chinesische Aktien, ETFs und US-Aktien. Speicherung in DuckDB, Export als gemeinsame Parquet-Datenpakete.
+Lokale Backtesting-Daten für [SimTradeLab](https://github.com/kay-ou/SimTradeLab) und SimTradeDesk aus fünf Märkten: chinesische Aktien und ETFs, USA, Deutschland, Taiwan und Hongkong. Speicherung in DuckDB, Export als Parquet-Datenpakete.
 
 ## Weboberfläche starten
 
@@ -20,9 +20,9 @@ npm run ui -- --port 8767
 
 Mit **Backtesting-Daten aktualisieren** werden Aktien und ETFs gemeinsam ergänzt. Gültige vorhandene Daten werden übersprungen. Fortschritt, Abbruch und Wiederholung fehlgeschlagener Einheiten sind sichtbar. Aktien- und ETF-Statistiken werden getrennt angezeigt; Quartalsberichte und ETF-PCF stehen unter **Weitere Daten**.
 
-Unter **Backtestdaten exportieren** CN- oder US-Datenpakete erstellen und herunterladen. In das Datenverzeichnis von SimTradeLab / SimTradeDesk entpacken und die Verzeichnisstruktur beibehalten. Der US-Download erfolgt weiterhin über die CLI.
+Unter **Datenmarkt** den Markt auswählen und Tageskurse herunterladen oder ergänzen. Unter **Backtestdaten exportieren** CN-, US-, DE-, TW- oder HK-Datenpakete erstellen und herunterladen. Beim Entpacken die Verzeichnisstruktur beibehalten. Minutendaten werden nicht heruntergeladen.
 
-Standarddatenbank: `data/cn.duckdb`; anderes Verzeichnis mit `--data-dir /path/to/data`. Der Datenbestand bestimmt den Aktualisierungsbedarf; kein gespeicherter Downloadverlauf. `npm run ui` installiert Abhängigkeiten und baut bei Bedarf automatisch. Der erste freie Port ab 8765 wird gewählt; die Adresse steht im Terminal. Chinesisch, Englisch und Deutsch sind oben umschaltbar; die erste Auswahl folgt dem Browser; die manuelle Auswahl wird gespeichert.
+Das zentrale Datenverzeichnis und eigene API-Zugangsdaten in den Einstellungen wählen; alternativ `--data-dir /path/to/data` verwenden. Der Datenbestand bestimmt den Aktualisierungsbedarf; kein gespeicherter Downloadverlauf. `npm run ui` installiert Abhängigkeiten und baut bei Bedarf automatisch. Der erste freie Port ab 8765 wird gewählt; die Adresse steht im Terminal. Die fünf Sprachen sind vereinfachtes Chinesisch, traditionelles Chinesisch für Taiwan, traditionelles Chinesisch für Hongkong, Englisch und Deutsch. Die erste Auswahl folgt dem Browser; die manuelle Auswahl wird gespeichert.
 
 ## Fertige Daten oder CLI
 

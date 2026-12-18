@@ -21,6 +21,7 @@ from simtradedata.config.field_mappings import (
     benchmark_history_ok,
 )
 from simtradedata.utils.paths import DUCKDB_PATH
+from simtradedata.source_policy import open_database
 
 DB_PATH = str(DUCKDB_PATH)
 
@@ -656,7 +657,7 @@ def check_integrity(
         return report
 
     _add_check(checks, "database_exists", True, path=str(db_file))
-    conn = duckdb.connect(str(db_file), read_only=True)
+    conn = open_database(db_file, read_only=True)
     try:
         table_counts = _table_counts(conn)
         report["tables"] = table_counts
@@ -929,7 +930,7 @@ def print_human_report(report: dict[str, Any]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check SimTradeData integrity")
     parser.add_argument("--db-path", default=DB_PATH, help="DuckDB database path")
-    parser.add_argument("--market", default="cn", choices=["cn", "us"])
+    parser.add_argument("--market", default="cn", choices=["cn", "us", "hk", "tw", "de"])
     parser.add_argument(
         "--target-date",
         default=None,

@@ -1,10 +1,21 @@
 import { useSyncExternalStore } from 'react';
 import translations from './translations.js';
+import OpenCC from 'opencc-js/cn2t';
 
 const storageKey = 'simtradedata.language';
-const supported = ['zh', 'en', 'de'];
+const supported = ['zh', 'en', 'de', 'zh-TW', 'zh-HK'];
+const traditional = {
+  'zh-TW': OpenCC.Converter({ from: 'cn', to: 'tw' }),
+  'zh-HK': OpenCC.Converter({ from: 'cn', to: 'hk' }),
+};
 const patterns = Object.entries(translations).filter(([key]) => key.includes('{0}')).sort(([a], [b]) => b.replace(/\{\d+\}/g, '').length - a.replace(/\{\d+\}/g, '').length);
-const normalize = value => supported.includes(value?.split('-')[0]) ? value.split('-')[0] : 'en';
+const normalize = value => {
+  const tag = (value || '').replace('_', '-').toLowerCase();
+  if (/^zh-(?:hant-)?(hk|mo)(-|$)/.test(tag)) return 'zh-HK';
+  if (/^zh-(tw|hant)(-|$)/.test(tag)) return 'zh-TW';
+  const base = tag.split('-')[0];
+  return ['zh', 'en', 'de'].includes(base) ? base : 'en';
+};
 function initialLanguage() {
   try {
     const saved = localStorage.getItem(storageKey);
@@ -14,7 +25,7 @@ function initialLanguage() {
 }
 let language = initialLanguage();
 const listeners = new Set();
-export const locale = () => ({ zh: 'zh-CN', en: 'en-US', de: 'de-DE' })[language];
+export const locale = () => ({ zh: 'zh-CN', en: 'en-US', de: 'de-DE', 'zh-TW': 'zh-TW', 'zh-HK': 'zh-HK' })[language];
 const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener); };
 function applyLanguage(value) {
   language = value;
@@ -32,6 +43,7 @@ export function useLanguage() {
 }
 export function t(value, parameters = []) {
   if (typeof value !== 'string') return value;
+  if (traditional[language]) return traditional[language](value).replace(/\{(\d+)\}/g, (_, n) => parameters[n] ?? `{${n}}`);
   const key = value.trim();
   const index = language === 'de' ? 1 : 0;
   let result = language === 'zh' ? value : translations[value]?.[index] ?? (translations[key] ? value.replace(key, translations[key][index]) : value);
@@ -49,7 +61,7 @@ export function t(value, parameters = []) {
 }
 export function translateError(value) {
   const translated = t(value);
-  if (language === 'zh' || !value || translated !== value) return translated;
+  if (language.startsWith('zh') || !value || translated !== value) return translated;
   return `${language === 'de' ? 'Anfrage fehlgeschlagen' : 'Request failed'}: ${value}`;
 }
 window.addEventListener('storage', event => {

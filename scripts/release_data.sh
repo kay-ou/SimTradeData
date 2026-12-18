@@ -13,10 +13,13 @@
 #   COS:     COS_SECRET_ID / COS_SECRET_KEY env vars set
 
 set -euo pipefail
+export SIMTRADE_GITHUB_EXPORT=1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PYTHON="${PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
+export SIMTRADE_DATA_DIR="${SIMTRADE_DATA_DIR:-$PROJECT_ROOT}"
+SOURCE_DATA_DIR="${SIMTRADE_DATABASE_DIR:-$SIMTRADE_DATA_DIR/data}"
 
 # ── Defaults ────────────────────────────────────────────────────────
 MARKET="cn"
@@ -50,8 +53,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 MARKET=$(echo "$MARKET" | tr '[:upper:]' '[:lower:]')
-if [[ "$MARKET" != "cn" && "$MARKET" != "us" && "$MARKET" != "all" ]]; then
-  echo "ERROR: --market must be cn, us, or all"
+if [[ "$MARKET" != "cn" && "$MARKET" != "us" && "$MARKET" != "hk" && "$MARKET" != "tw" && "$MARKET" != "de" && "$MARKET" != "all" ]]; then
+  echo "ERROR: --market must be cn, us, hk, tw, de, or all"
   exit 1
 fi
 
@@ -150,7 +153,7 @@ release_cos_delta() {
     echo "ERROR: delta-only publishing requires an existing COS baseline"
     return 1
   fi
-  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$market" --last-sync "$base_version" || return 1
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$SOURCE_DATA_DIR" --market "$market" --last-sync "$base_version" || return 1
   local archive_dir
   archive_dir=$(mktemp -d "/tmp/data-${market}-delta.XXXXXX")
   trap 'rm -rf "$archive_dir"' RETURN EXIT
@@ -158,7 +161,7 @@ release_cos_delta() {
   local manifest="$archive_dir/manifest.json"
   local integrity="$archive_dir/integrity.json"
   "$PYTHON" scripts/check_integrity.py --market "$market" --strict --json-output "$integrity" || return 1
-  "$PYTHON" scripts/api_export_delta.py --market "$market" --last-sync "$base_version" --output "$archive" || return 1
+  "$PYTHON" scripts/api_export_delta.py --market "$market" --last-sync "$base_version" --output "$archive" --github || return 1
   tar -xOf "$archive" manifest.json > "$manifest" || return 1
   if ! delta_versions_are_valid < "$manifest" || ! delta_is_publishable < "$manifest"; then
     echo "ERROR: delta is unavailable or invalid; baseline publishing is not allowed"
@@ -173,7 +176,7 @@ raise SystemExit(0 if m["from_version"] == sys.argv[3] and m["to_version"] == re
   local version archive_name
   version=$(run_cos_python -c 'import json,sys; print(json.load(open(sys.argv[1]))["to_version"])' "$manifest")
   archive_name="data-${market}-${base_version}-to-${version}-delta.tar.gz"
-  "$PYTHON" scripts/export_parquet.py --market "$market" --metadata-only || return 1
+  "$PYTHON" scripts/export_parquet.py --market "$market" --metadata-only --github || return 1
   mv "$archive" "$archive_dir/$archive_name"
   archive="$archive_dir/$archive_name"
   run_cos_upload --skip-index --file "$archive" --data-manifest "$manifest" \
@@ -216,7 +219,7 @@ release_market() {
   # 1. Export
   echo "=== Exporting $market data ==="
   cd "$PROJECT_ROOT"
-  "$PYTHON" scripts/export_parquet.py --market "$market"
+  "$PYTHON" scripts/export_parquet.py --market "$market" --github
 
   # Data manifest produced by export_parquet.py
   local data_manifest="$export_dir/manifest.json"
@@ -227,7 +230,7 @@ release_market() {
   if [[ "${SIMTRADE_DATA_INCLUDE_FUNDAMENTALS:-1}" == "0" ]]; then
     "$PYTHON" scripts/check_integrity.py --market "$market" --export-dir "$export_dir" --strict
   fi
-  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$market" --export-dir "$export_dir"
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$SOURCE_DATA_DIR" --market "$market" --export-dir "$export_dir"
 
   local version
   version=$(run_cos_python -c "import json; print(json.load(open('$data_manifest'))['version'])")
@@ -309,7 +312,7 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
           local delta_manifest
           if delta_manifest=$(mktemp "$archive_dir/delta-manifest.XXXXXX.json"); then
             echo "  Building COS delta from $cos_base_version to $version..."
-            if "$PYTHON" scripts/api_export_delta.py --market "$market" --last-sync "$cos_base_version" --output "$delta_archive"; then
+            if "$PYTHON" scripts/api_export_delta.py --market "$market" --last-sync "$cos_base_version" --output "$delta_archive" --github; then
               if tar -xOf "$delta_archive" manifest.json > "$delta_manifest"; then
                 if delta_versions_are_valid < "$delta_manifest" 2>/dev/null; then
                   local delta_manifest_status=0
@@ -425,15 +428,18 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
 # ── Main ─────────────────────────────────────────────────────────────
 cd "$PROJECT_ROOT"
 if ! $DELTA_ONLY && [[ "$MARKET" == "all" ]]; then
-  for validation_market in cn us; do
-    "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$validation_market"
+  for validation_market in cn us hk tw de; do
+    "$PYTHON" -m simtradedata.update_validation --data-dir "$SOURCE_DATA_DIR" --market "$validation_market"
   done
 elif ! $DELTA_ONLY; then
-  "$PYTHON" -m simtradedata.update_validation --data-dir "$PROJECT_ROOT/data" --market "$MARKET"
+  "$PYTHON" -m simtradedata.update_validation --data-dir "$SOURCE_DATA_DIR" --market "$MARKET"
 fi
 if [ "$MARKET" = "all" ]; then
   release_market "cn"
   release_market "us"
+  release_market "hk"
+  release_market "tw"
+  release_market "de"
 else
   release_market "$MARKET"
 fi

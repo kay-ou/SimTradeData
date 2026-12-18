@@ -494,7 +494,7 @@ def main():
     )
     parser.add_argument("--bucket", required=True, help="COS bucket name")
     parser.add_argument("--region", required=True, help="COS region (e.g. ap-guangzhou)")
-    parser.add_argument("--market", choices=["cn", "us"])
+    parser.add_argument("--market", choices=["cn", "us", "hk", "tw", "de"])
     parser.add_argument(
         "--print-latest-version",
         action="store_true",

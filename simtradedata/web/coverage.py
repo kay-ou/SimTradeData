@@ -10,6 +10,7 @@ import pandas as pd
 from simtradedata.config.mootdx_finvalue_map import FULL_FUNDAMENTAL_FIELDS
 from simtradedata.web.daily_categories import DAILY_CATEGORIES, ETF_SYMBOL_PATTERN, STOCK_SYMBOL_PATTERN, NON_TRADING_ETF_CODES
 from simtradedata.utils.ttm_calculator import get_quarters_in_range
+from simtradedata.source_policy import open_database
 
 CORE_FIELDS = ["basic_eps", "total_assets", "good_will", "administration_expense", "total_operating_revenue", "diluted_eps"]
 
@@ -48,7 +49,7 @@ def inspect_coverage(data_dir: Path, start: str, end: str, symbols=None, include
     conn = None
     try:
         if db_path.exists():
-            conn = duckdb.connect(str(db_path), read_only=True)
+            conn = open_database(db_path, read_only=True)
             tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
             expected = trading_dates(conn, start, end)
             result["calendar_available"] = bool(expected)

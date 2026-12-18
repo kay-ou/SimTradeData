@@ -740,6 +740,12 @@ def main(argv=None):
             result = export_bundle(data_dir, request['market'])
             emit(stage='export', message='回测数据包已生成', completed=7, total=7, result=result)
             return 0
+        if request.get("market", "cn") != "cn":
+            from simtradedata.web.market_daily import run
+            from simtradedata.web.plans import validate_request
+            result = run(data_dir, validate_request(request), emit)
+            emit(stage="verify", message="更新验收通过" if result["validation"]["status"] == "pass" else "更新验收失败，仍有未解决项", result=result)
+            return 1 if result["failed_units"] else 0
         plan = build_plan(data_dir, request)
         # The server also checks ETF catalogue gaps that the DB-only plan cannot see.
         if request['dataset'] == 'daily' and '--daily-work-pending' in args[2:]:

@@ -1,6 +1,7 @@
 """Validate update intents and build reviewable, deterministic update plans."""
 
 import re
+from simtradedata.config.markets import MARKETS
 from datetime import date
 from pathlib import Path
 
@@ -12,9 +13,14 @@ DATASETS = {"daily", "fundamentals", "pcf", "calendar"}
 
 
 def validate_request(body):
-    if not isinstance(body, dict) or set(body) - {"dataset", "mode", "start_date", "end_date", "symbols"}:
+    if not isinstance(body, dict) or set(body) - {"dataset", "mode", "start_date", "end_date", "symbols", "market"}:
         raise ValueError("更新参数不合法")
     dataset, mode = body.get("dataset"), body.get("mode")
+    market = body.get("market", "cn")
+    if market not in MARKETS:
+        raise ValueError("请选择支持的市场")
+    if market != "cn" and (dataset != "daily" or mode not in {"auto", "incremental"}):
+        raise ValueError("此市场目前仅支持日线智能补齐")
     if dataset not in DATASETS or mode not in MODES:
         raise ValueError("请选择有效的数据类别和更新方式")
     if mode == "repair" and dataset != "daily":
@@ -30,9 +36,10 @@ def validate_request(body):
         raise ValueError("结束日期不能在未来")
     symbols = body.get("symbols", [])
     if not isinstance(symbols, list) or len(symbols) > 100 or any(
-        not isinstance(symbol, str) or not re.fullmatch(r"\d{6}\.(SS|SZ|BJ)", symbol) for symbol in symbols
+        not isinstance(symbol, str) or not re.fullmatch({"cn": r"\d{6}\.(SS|SZ|BJ)", "us": r"[A-Z0-9.-]+\.US",
+            "hk": r"\d{4,5}\.HK", "tw": r"[A-Z0-9]+\.(TW|TWO)", "de": r"[A-Z0-9.-]+\.DE"}[market], symbol) for symbol in symbols
     ):
-        raise ValueError("证券代码应为六位数字和 .SS/.SZ/.BJ 后缀，最多 100 个")
+        raise ValueError("证券代码与所选市场不匹配，最多 100 个")
     symbols = list(dict.fromkeys(symbols))
     if dataset == "fundamentals" and symbols:
         raise ValueError("季度财务包按全市场更新，不接受单证券筛选")
@@ -43,11 +50,15 @@ def validate_request(body):
             raise ValueError("历史 PCF 目前仅支持明确指定的深市 ETF（15 开头，.SZ）")
         if mode == "reparse":
             raise ValueError("PCF 尚未缓存原始 XML，不能重新解析源文件")
-    return {"dataset": dataset, "mode": mode, "start_date": start, "end_date": end, "symbols": symbols}
+    return {"dataset": dataset, "mode": mode, "start_date": start, "end_date": end, "symbols": symbols,
+            **({"market": market} if market != "cn" else {})}
 
 
 def build_plan(data_dir: Path, body):
     request = validate_request(body)
+    if request.get("market", "cn") != "cn":
+        from simtradedata.web.market_daily import plan
+        return plan(data_dir, request)
     coverage = inspect_coverage(data_dir, request["start_date"], request["end_date"], request["symbols"], include_pcf=request["dataset"] == "pcf")
     dataset = request["dataset"]
     if dataset == "calendar":

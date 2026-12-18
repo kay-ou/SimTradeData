@@ -20,12 +20,14 @@ import duckdb
 import pandas as pd
 
 from simtradedata.config.export_scope import include_fundamentals
+from simtradedata.config.markets import MARKETS, REGIONAL_MARKETS
 from simtradedata.config.field_mappings import (
     BENCHMARK_CONFIG,
     BENCHMARK_HISTORY_FLOOR,
     benchmark_history_ok,
 )
 from simtradedata.config.mootdx_finvalue_map import FULL_FUNDAMENTAL_FIELDS
+from simtradedata.source_policy import record_public_daily_sources
 from simtradedata.utils.directory_publication import directory_publication, recover_directory
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.utils.paths import DUCKDB_PATH, safe_rmtree
@@ -990,6 +992,7 @@ class DuckDBWriter:
             """).fetchdf()
             if not inserted.empty:
                 self._record_symbol_changes("stocks", inserted)
+                record_public_daily_sources(self.conn, inserted)
             written = len(inserted)
         else:
             self.conn.execute(f"""
@@ -997,6 +1000,7 @@ class DuckDBWriter:
                 SELECT {cols_str} FROM df
             """)
             self._record_symbol_changes("stocks", df)
+            record_public_daily_sources(self.conn, df)
             written = len(df)
 
         logger.debug(f"Wrote {written} market rows for {symbol}")
@@ -1016,6 +1020,7 @@ class DuckDBWriter:
             fields = ','.join(columns)
             inserted = self.conn.execute(f'INSERT INTO stocks ({fields}) SELECT {fields} FROM _daily_batch ON CONFLICT DO NOTHING RETURNING symbol,date').fetchdf()
             self._record_symbol_changes('stocks', inserted)
+            record_public_daily_sources(self.conn, inserted)
             return len(inserted)
         finally:
             self.conn.unregister('_daily_batch')
@@ -1737,6 +1742,8 @@ class DuckDBWriter:
 
     def export_to_parquet(self, output_dir: str, market: str = "cn", progress_callback=None) -> None:
         """Prepare a complete package before replacing the installed export."""
+        if market not in MARKETS:
+            raise ValueError("Unsupported market")
         target = Path(output_dir)
         self._validate_export_directory(target)
         if target.exists() and not target.is_dir():
@@ -1779,7 +1786,7 @@ class DuckDBWriter:
 
         try:
             # Compute derived fields before export
-            export_fundamentals = include_fundamentals()
+            export_fundamentals = include_fundamentals() and market not in REGIONAL_MARKETS
             if market == "cn" and export_fundamentals:
                 self.compute_derived_fundamentals()
 
@@ -1839,6 +1846,8 @@ class DuckDBWriter:
         self, output_dir: str, base_version: str, target_version: str | None = None,
         market: str = "cn", base_history_id: str | None = None,
     ) -> None:
+        if market not in MARKETS:
+            raise ValueError("Unsupported market")
         target = Path(output_dir)
         self._validate_export_directory(target)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1884,7 +1893,7 @@ class DuckDBWriter:
         if market == "us":
             self._check_us_export_history(base_version, base_history_id)
 
-        export_fundamentals = include_fundamentals()
+        export_fundamentals = include_fundamentals() and market not in REGIONAL_MARKETS
         if export_fundamentals:
             self._restore_legacy_roa("")
 
@@ -2207,7 +2216,7 @@ class DuckDBWriter:
             lifespan_filters.append(cn_cond)
         lifespan_where = "WHERE " + " AND ".join(lifespan_filters)
 
-        if market == "us":
+        if market != "cn":
             high_limit_sql = "CAST(NULL AS DOUBLE) AS high_limit"
             low_limit_sql = "CAST(NULL AS DOUBLE) AS low_limit"
         else:
@@ -2233,13 +2242,13 @@ class DuckDBWriter:
             low_limit_sql = f"CASE WHEN regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}') THEN (SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date) ELSE COALESCE((SELECT s.low_limit FROM stocks s WHERE s.symbol=filled.symbol AND s.date=filled.date), {low_value}) END AS low_limit"
 
         history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
-        price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
-        active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
+        price_available = "s.symbol IS NOT NULL" if market != "cn" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
+        active_quote = "source_quote" if market != "cn" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
         reference_date = f"CASE WHEN {active_quote} THEN date END"
         lag_close = (f"last_value(CASE WHEN {active_quote} THEN close END IGNORE NULLS) OVER "
                      "(PARTITION BY symbol ORDER BY date ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)"
-                     if market == "us" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
-        reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
+                     if market != "cn" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
+        reference_quote = "wl.source_quote" if market != "cn" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_stocks_export AS
             WITH trade_cal AS (
@@ -2869,13 +2878,13 @@ class DuckDBWriter:
 
         batch_size = 250
         history_filter = _us_history_filter("ls.symbol", "tc.date") if market == "us" else ""
-        price_available = "s.symbol IS NOT NULL" if market == "us" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
-        active_quote = "source_quote" if market == "us" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
+        price_available = "s.symbol IS NOT NULL" if market != "cn" else f"(s.volume > 0 OR regexp_full_match(s.symbol, '{ETF_SYMBOL_PATTERN}'))"
+        active_quote = "source_quote" if market != "cn" else f"(volume > 0 OR regexp_full_match(symbol, '{ETF_SYMBOL_PATTERN}')) AND source_quote"
         reference_date = f"CASE WHEN {active_quote} THEN date END"
         lag_close = (f"last_value(CASE WHEN {active_quote} THEN close END IGNORE NULLS) OVER "
                      "(PARTITION BY symbol ORDER BY date ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)"
-                     if market == "us" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
-        reference_quote = "wl.source_quote" if market == "us" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
+                     if market != "cn" else "LAG(close) OVER (PARTITION BY symbol ORDER BY date)")
+        reference_quote = "wl.source_quote" if market != "cn" else f"(wl.volume > 0 OR regexp_full_match(wl.symbol, '{ETF_SYMBOL_PATTERN}')) AND wl.source_quote"
         total_batches = (len(symbols) + batch_size - 1) // batch_size
         for offset in range(0, len(symbols), batch_size):
             batch = symbols[offset:offset + batch_size]
@@ -2963,7 +2972,7 @@ class DuckDBWriter:
                 LEFT JOIN adj ON adj.symbol = wl.symbol AND adj.date = wl.date
             """)
             # Write per-symbol parquet files with price limits
-            if market == "us":
+            if market != "cn":
                 for symbol in batch:
                     se = symbol.replace("'", "''")
                     self.conn.execute(f"""
@@ -3172,7 +3181,7 @@ class DuckDBWriter:
             "description": f"SimTradeData export ({stock_count} stocks)",
             "export_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
-        if not include_fundamentals():
+        if not include_fundamentals() or market in REGIONAL_MARKETS:
             manifest["datasets"] = ["stocks", "valuation", "exrights", "metadata"]
         if market == "cn":
             manifest["historical_evidence"] = {
@@ -3181,6 +3190,8 @@ class DuckDBWriter:
                 "metadata_version_time": "observed_at",
             }
 
+        if market in REGIONAL_MARKETS:
+            manifest.update({key: MARKETS[market][key] for key in ("currency", "timezone", "benchmark")})
         with open(output_dir / "manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
 
@@ -3216,5 +3227,7 @@ class DuckDBWriter:
             "files": files,
             "export_date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if market in REGIONAL_MARKETS:
+            manifest.update({key: MARKETS[market][key] for key in ("currency", "timezone", "benchmark")})
         with open(output_dir / "manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)

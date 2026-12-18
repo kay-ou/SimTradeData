@@ -12,7 +12,7 @@ export default defineConfig({
     launchOptions: process.env.UI_CHROMIUM_EXECUTABLE ? { executablePath: process.env.UI_CHROMIUM_EXECUTABLE } : {},
   },
   webServer: {
-    command: 'uv run python tests/ui_server.py',
+    command: process.env.UI_TEST_SERVER_COMMAND || 'uv run python tests/ui_server.py',
     cwd: fileURLToPath(new URL('../../', import.meta.url)),
     url: 'http://127.0.0.1:18765/api/jobs',
     reuseExistingServer: false,

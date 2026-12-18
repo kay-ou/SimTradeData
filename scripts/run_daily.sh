@@ -6,9 +6,10 @@
 #   bash scripts/run_daily.sh
 #
 # Environment variables:
-#   MARKET              Market to refresh: cn | us (default: cn)
+#   MARKET              Market to refresh: cn | us | hk | tw | de (default: cn)
 #   PUBLISH_TARGETS     local | github | cos | all (default: github)
 #   SIMTRADE_DATA_DIR   Path to SimTradeData repo (default: ../SimTradeData)
+#   SIMTRADE_DATABASE_DIR Central database directory (default: repository data/)
 #   COS_BUCKET          COS bucket name (required for cos target)
 #   COS_REGION          COS region (required for cos target)
 #   COS_KEY_PREFIX      COS key prefix (default: "")
@@ -35,7 +36,7 @@ MARKET="$(echo "${MARKET:-cn}" | tr '[:upper:]' '[:lower:]')"
 PUBLISH_TARGETS="${PUBLISH_TARGETS:-github}"
 SIMTRADE_DATA_DIR="${SIMTRADE_DATA_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 PYTHON="${PYTHON:-$SIMTRADE_DATA_DIR/.venv/bin/python}"
-export PYTHON
+export PYTHON SIMTRADE_DATA_DIR
 COS_BUCKET="${COS_BUCKET:-}"
 COS_REGION="${COS_REGION:-}"
 COS_KEY_PREFIX="${COS_KEY_PREFIX:-}"
@@ -61,8 +62,8 @@ if [[ "$SIMTRADE_DATA_INCLUDE_FUNDAMENTALS" != "0" && "$SIMTRADE_DATA_INCLUDE_FU
   exit 1
 fi
 
-if [[ "$MARKET" != "cn" && "$MARKET" != "us" ]]; then
-  echo "ERROR: MARKET must be cn or us"
+if [[ "$MARKET" != "cn" && "$MARKET" != "us" && "$MARKET" != "hk" && "$MARKET" != "tw" && "$MARKET" != "de" ]]; then
+  echo "ERROR: MARKET must be cn, us, hk, tw, or de"
   exit 1
 fi
 
@@ -82,6 +83,9 @@ if [[ "$INTEGRITY_STRICT" != "1" ]]; then
 fi
 
 DUCKDB_FILE="$SIMTRADE_DATA_DIR/data/${MARKET}.duckdb"
+if [[ -n "${SIMTRADE_DATABASE_DIR:-}" ]]; then
+  DUCKDB_FILE="$SIMTRADE_DATABASE_DIR/${MARKET}.duckdb"
+fi
 
 # ── Acquire single-instance lock ────────────────────────────────────
 exec 200>"$LOCK_FILE"
@@ -114,7 +118,7 @@ cleanup() {
   find "$release_dir" -maxdepth 1 -name "data-${MARKET}-*.tar.gz" \
     ! -name '*-delta.tar.gz' ! -name '*-floor-*' 2>/dev/null | sort \
     | head -n -"$LOCAL_RELEASE_KEEP" | xargs -r rm -f
-  rm -f "$SIMTRADE_DATA_DIR/data/downloads/hsjday.zip"
+  if [[ "$MARKET" == "cn" ]]; then rm -f "$(dirname "$DUCKDB_FILE")/downloads/hsjday.zip"; fi
 }
 
 tracks_local_release_version() {
@@ -124,12 +128,15 @@ tracks_local_release_version() {
 run_download() {
   if [[ "$MARKET" == "us" ]]; then
     "$PYTHON" scripts/download_us.py
-  else
+  elif [[ "$MARKET" == "cn" ]]; then
     local args=(--tdx-download --source "${SIMTRADE_DATA_DOWNLOAD_SOURCE:-all}" --skip-mootdx-ohlcv --skip-bonus-fix)
     if [[ "${SIMTRADE_DATA_INCLUDE_FUNDAMENTALS:-1}" == "0" ]]; then
       args+=(--skip-fundamentals)
     fi
     "$PYTHON" scripts/download.py "${args[@]}"
+  else
+    local cache="${SIMTRADE_DOWNLOAD_CACHE:-$("$PYTHON" -c 'from simtradedata.config.local_settings import settings_path; print(settings_path().parent / "market-downloads")')}"
+    "$PYTHON" -m simtradedata.market_update --markets "$MARKET" --data-dir "$(dirname "$DUCKDB_FILE")" --cache-dir "$cache" --start-date "${SIMTRADE_HISTORY_START:-2015-01-01}"
   fi
 }
 
@@ -158,8 +165,8 @@ import duckdb
 from pathlib import Path
 from simtradedata.utils.paths import DATA_PATH
 
-db_map = {'cn': DATA_PATH / 'cn.duckdb', 'us': DATA_PATH / 'us.duckdb'}
-db_path = str(db_map.get('$market', db_map['cn']))
+db_map = {market: DATA_PATH / f'{market}.duckdb' for market in ('cn', 'us', 'hk', 'tw', 'de')}
+db_path = str(db_map['$market'])
 p = Path(db_path)
 if not p.exists():
     print('')

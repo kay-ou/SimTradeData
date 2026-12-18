@@ -1,0 +1,222 @@
+- generic [ref=f2e1]:
+  - generic [ref=f2e2]:
+    - generic [ref=f2e3]:
+      - text: DeepSeek V4.1 Flash 现已更新至 V4.1-Flash-1214 版本，Agent 能力全面提升，强化长程复杂任务执行能力，欢迎测试和反馈。
+      - link "点击查看详情" [ref=f2e4] [cursor=pointer]:
+        - /url: https://api-docs.deepseek.com/zh-cn/updates/
+    - button [ref=f2e6] [cursor=pointer]
+  - generic [ref=f2e13]:
+    - complementary [ref=f2e14]:
+      - generic [ref=f2e15]:
+        - generic [ref=f2e16]:
+          - img "DeepSeek 开放平台" [ref=f2e17]
+          - img "DeepSeek 开放平台" [ref=f2e28]
+        - generic [ref=f2e34]:
+          - menu [ref=f2e35]:
+            - menuitem "用量信息" [ref=f2e36] [cursor=pointer]
+            - menuitem "API keys" [ref=f2e42] [cursor=pointer]
+            - menuitem "项目" [ref=f2e46] [cursor=pointer]
+            - menuitem "充值" [ref=f2e51] [cursor=pointer]
+            - menuitem "账单" [ref=f2e56] [cursor=pointer]
+            - menuitem "接口文档" [ref=f2e63] [cursor=pointer]
+            - menuitem "帮助与反馈" [ref=f2e69] [cursor=pointer]
+            - menuitem "产品定价" [ref=f2e74] [cursor=pointer]
+            - menuitem "网页版免费对话" [ref=f2e80] [cursor=pointer]
+          - button "kay ou" [ref=f2e85] [cursor=pointer]
+    - main [ref=f2e95]:
+      - generic [ref=f2e97]:
+        - heading "账单" [level=1] [ref=f2e98]
+        - generic [ref=f2e99]:
+          - generic [ref=f2e100]:
+            - tablist [ref=f2e101]:
+              - tab "充值账单" [selected] [ref=f2e102] [cursor=pointer]
+              - tab "赠送账单" [ref=f2e103] [cursor=pointer]
+            - generic [ref=f2e104]:
+              - button "退款管理" [ref=f2e105] [cursor=pointer]
+              - button "发票管理" [ref=f2e108] [cursor=pointer]
+              - button "导出" [ref=f2e111] [cursor=pointer]
+          - table [ref=f2e121]:
+            - rowgroup [ref=f2e128]:
+              - row [ref=f2e129]:
+                - columnheader "订单编号" [ref=f2e130]
+                - columnheader "状态" [ref=f2e131]
+                - columnheader "金额" [ref=f2e132]
+                - columnheader "支付方式" [ref=f2e133]
+                - columnheader "创建时间" [ref=f2e134]
+            - rowgroup [ref=f2e135]:
+              - row [ref=f2e136]:
+                - cell [ref=f2e137]:
+                  - 'button "点击复制: 1794909180094yWidkoiyeNQyTyf" [ref=f2e139] [cursor=pointer]':
+                    - generic [ref=f2e141]: 1794909180094yWidkoiyeNQyTyf
+                - cell "成功" [ref=f2e142]
+                - cell "¥100" [ref=f2e145]
+                - cell "微信" [ref=f2e146]
+                - cell "2026-11-17 10:53:00" [ref=f2e147]
+              - row [ref=f2e148]:
+                - cell [ref=f2e149]:
+                  - 'button "点击复制: 1792638983445NlfRizfKlRCHpFm" [ref=f2e151] [cursor=pointer]':
+                    - generic [ref=f2e153]: 1792638983445NlfRizfKlRCHpFm
+                - cell "成功" [ref=f2e154]
+                - cell "¥300" [ref=f2e157]
+                - cell "微信" [ref=f2e158]
+                - cell "2026-10-22 05:16:23" [ref=f2e159]
+              - row [ref=f2e160]:
+                - cell [ref=f2e161]:
+                  - 'button "点击复制: 1791684112834USFkjUYANIxfQXm" [ref=f2e163] [cursor=pointer]':
+                    - generic [ref=f2e165]: 1791684112834USFkjUYANIxfQXm
+                - cell "成功" [ref=f2e166]
+                - cell "¥300" [ref=f2e169]
+                - cell "微信" [ref=f2e170]
+                - cell "2026-10-11 04:01:53" [ref=f2e171]
+              - row [ref=f2e172]:
+                - cell [ref=f2e173]:
+                  - 'button "点击复制: 1790335995478jBVgxtCwORHxHdo" [ref=f2e175] [cursor=pointer]':
+                    - generic [ref=f2e177]: 1790335995478jBVgxtCwORHxHdo
+                - cell "成功" [ref=f2e178]
+                - cell "¥300" [ref=f2e181]
+                - cell "微信" [ref=f2e182]
+                - cell "2026-09-25 13:33:15" [ref=f2e183]
+              - row [ref=f2e184]:
+                - cell [ref=f2e185]:
+                  - 'button "点击复制: 1789293987328nwXlIwdWnNUJbjg" [ref=f2e187] [cursor=pointer]':
+                    - generic [ref=f2e189]: 1789293987328nwXlIwdWnNUJbjg
+                - cell "成功" [ref=f2e190]
+                - cell "¥300" [ref=f2e193]
+                - cell "微信" [ref=f2e194]
+                - cell "2026-09-13 12:06:27" [ref=f2e195]
+              - row [ref=f2e196]:
+                - cell [ref=f2e197]:
+                  - 'button "点击复制: 1789109117135risYnsbLhWtAYnT" [ref=f2e199] [cursor=pointer]':
+                    - generic [ref=f2e201]: 1789109117135risYnsbLhWtAYnT
+                - cell "成功" [ref=f2e202]
+                - cell "¥100" [ref=f2e205]
+                - cell "微信" [ref=f2e206]
+                - cell "2026-09-11 08:45:17" [ref=f2e207]
+              - row [ref=f2e208]:
+                - cell [ref=f2e209]:
+                  - 'button "点击复制: 1788491284256WQKrdZPkpdgNiOQ" [ref=f2e211] [cursor=pointer]':
+                    - generic [ref=f2e213]: 1788491284256WQKrdZPkpdgNiOQ
+                - cell "成功" [ref=f2e214]
+                - cell "¥100" [ref=f2e217]
+                - cell "微信" [ref=f2e218]
+                - cell "2026-09-04 05:08:04" [ref=f2e219]
+              - row [ref=f2e220]:
+                - cell [ref=f2e221]:
+                  - 'button "点击复制: 1788186567032JyKNqVVDcMhyJfV" [ref=f2e223] [cursor=pointer]':
+                    - generic [ref=f2e225]: 1788186567032JyKNqVVDcMhyJfV
+                - cell "成功" [ref=f2e226]
+                - cell "¥100" [ref=f2e229]
+                - cell "微信" [ref=f2e230]
+                - cell "2026-08-31 16:29:27" [ref=f2e231]
+              - row [ref=f2e232]:
+                - cell [ref=f2e233]:
+                  - 'button "点击复制: 1787379188410rGsfpZeCXmzNSUX" [ref=f2e235] [cursor=pointer]':
+                    - generic [ref=f2e237]: 1787379188410rGsfpZeCXmzNSUX
+                - cell "成功" [ref=f2e238]
+                - cell "¥300" [ref=f2e241]
+                - cell "微信" [ref=f2e242]
+                - cell "2026-08-22 08:13:08" [ref=f2e243]
+              - row [ref=f2e244]:
+                - cell [ref=f2e245]:
+                  - 'button "点击复制: 1787324019136xTMDpykFPlmZVpj" [ref=f2e247] [cursor=pointer]':
+                    - generic [ref=f2e249]: 1787324019136xTMDpykFPlmZVpj
+                - cell "成功" [ref=f2e250]
+                - cell "¥100" [ref=f2e253]
+                - cell "微信" [ref=f2e254]
+                - cell "2026-08-21 16:53:39" [ref=f2e255]
+              - row [ref=f2e256]:
+                - cell [ref=f2e257]:
+                  - 'button "点击复制: 1786893247179xNQANVxJvclxVMr" [ref=f2e259] [cursor=pointer]':
+                    - generic [ref=f2e261]: 1786893247179xNQANVxJvclxVMr
+                - cell "成功" [ref=f2e262]
+                - cell "¥100" [ref=f2e265]
+                - cell "微信" [ref=f2e266]
+                - cell "2026-08-16 17:14:07" [ref=f2e267]
+              - row [ref=f2e268]:
+                - cell [ref=f2e269]:
+                  - 'button "点击复制: 1786893238670HjqddGNWLnYYWGC" [ref=f2e271] [cursor=pointer]':
+                    - generic [ref=f2e273]: 1786893238670HjqddGNWLnYYWGC
+                - cell "已取消" [ref=f2e274]
+                - cell "¥100" [ref=f2e277]
+                - cell "支付宝" [ref=f2e278]
+                - cell "2026-08-16 17:13:58" [ref=f2e279]
+              - row [ref=f2e280]:
+                - cell [ref=f2e281]:
+                  - 'button "点击复制: cmbUnionPay1784835414613PjEW" [ref=f2e283] [cursor=pointer]':
+                    - generic [ref=f2e285]: cmbUnionPay1784835414613PjEW
+                - cell "成功" [ref=f2e286]
+                - cell "¥50" [ref=f2e289]
+                - cell "微信" [ref=f2e290]
+                - cell "2026-07-23 21:36:54" [ref=f2e291]
+              - row [ref=f2e292]:
+                - cell [ref=f2e293]:
+                  - 'button "点击复制: cmbUnionPay1783430883215MCHL" [ref=f2e295] [cursor=pointer]':
+                    - generic [ref=f2e297]: cmbUnionPay1783430883215MCHL
+                - cell "成功" [ref=f2e298]
+                - cell "¥50" [ref=f2e301]
+                - cell "微信" [ref=f2e302]
+                - cell "2026-07-07 15:28:03" [ref=f2e303]
+              - row [ref=f2e304]:
+                - cell [ref=f2e305]:
+                  - 'button "点击复制: cmbUnionPay1780498691691URoN" [ref=f2e307] [cursor=pointer]':
+                    - generic [ref=f2e309]: cmbUnionPay1780498691691URoN
+                - cell "成功" [ref=f2e310]
+                - cell "¥100" [ref=f2e313]
+                - cell "微信" [ref=f2e314]
+                - cell "2026-06-03 16:58:11" [ref=f2e315]
+              - row [ref=f2e316]:
+                - cell [ref=f2e317]:
+                  - 'button "点击复制: cmbUnionPay1780146864233oYvC" [ref=f2e319] [cursor=pointer]':
+                    - generic [ref=f2e321]: cmbUnionPay1780146864233oYvC
+                - cell "成功" [ref=f2e322]
+                - cell "¥50" [ref=f2e325]
+                - cell "微信" [ref=f2e326]
+                - cell "2026-05-30 15:14:24" [ref=f2e327]
+              - row [ref=f2e328]:
+                - cell [ref=f2e329]:
+                  - 'button "点击复制: cmbUnionPay1780144850428rHGS" [ref=f2e331] [cursor=pointer]':
+                    - generic [ref=f2e333]: cmbUnionPay1780144850428rHGS
+                - cell "已取消" [ref=f2e334]
+                - cell "¥50" [ref=f2e337]
+                - cell "微信" [ref=f2e338]
+                - cell "2026-05-30 14:40:50" [ref=f2e339]
+              - row [ref=f2e340]:
+                - cell [ref=f2e341]:
+                  - 'button "点击复制: cmbUnionPay1779532056682cedr" [ref=f2e343] [cursor=pointer]':
+                    - generic [ref=f2e345]: cmbUnionPay1779532056682cedr
+                - cell "成功" [ref=f2e346]
+                - cell "¥100" [ref=f2e349]
+                - cell "微信" [ref=f2e350]
+                - cell "2026-05-23 12:27:36" [ref=f2e351]
+              - row [ref=f2e352]:
+                - cell [ref=f2e353]:
+                  - 'button "点击复制: cmbUnionPay1779197359112MSDE" [ref=f2e355] [cursor=pointer]':
+                    - generic [ref=f2e357]: cmbUnionPay1779197359112MSDE
+                - cell "成功" [ref=f2e358]
+                - cell "¥20" [ref=f2e361]
+                - cell "微信" [ref=f2e362]
+                - cell "2026-05-19 15:29:19" [ref=f2e363]
+              - row [ref=f2e364]:
+                - cell [ref=f2e365]:
+                  - 'button "点击复制: cmbUnionPay1779197306619cOPO" [ref=f2e367] [cursor=pointer]':
+                    - generic [ref=f2e369]: cmbUnionPay1779197306619cOPO
+                - cell "已取消" [ref=f2e370]
+                - cell "¥50" [ref=f2e373]
+                - cell "微信" [ref=f2e374]
+                - cell "2026-05-19 15:28:26" [ref=f2e375]
+              - row [ref=f2e376]:
+                - cell [ref=f2e377]:
+                  - 'button "点击复制: cmbUnionPay1778779705312RZEA" [ref=f2e379] [cursor=pointer]':
+                    - generic [ref=f2e381]: cmbUnionPay1778779705312RZEA
+                - cell "成功" [ref=f2e382]
+                - cell "¥20" [ref=f2e385]
+                - cell "微信" [ref=f2e386]
+                - cell "2026-05-14 19:28:25" [ref=f2e387]
+              - row [ref=f2e388]:
+                - cell [ref=f2e389]:
+                  - 'button "点击复制: cmbUnionPay1777970366785kTYo" [ref=f2e391] [cursor=pointer]':
+                    - generic [ref=f2e393]: cmbUnionPay1777970366785kTYo
+                - cell "成功" [ref=f2e394]
+                - cell "¥20" [ref=f2e397]
+                - cell "微信" [ref=f2e398]
+                - cell "2026-05-05 10:39:26" [ref=f2e399]

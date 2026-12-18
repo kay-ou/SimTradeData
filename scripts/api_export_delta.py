@@ -10,9 +10,10 @@ import tempfile
 from pathlib import Path
 
 import duckdb
-
 from check_integrity import _halted_symbols_on, _stock_universe
 from export_parquet import _resolve_db
+
+from simtradedata.source_policy import github_sources
 from simtradedata.writers.duckdb_writer import cn_stock_filter_sql
 
 
@@ -180,6 +181,7 @@ def export_api_delta(
     output: Path,
     max_days: int,
     retry_after: int = 300,
+    github: bool = False,
 ) -> None:
     if not db_path.exists():
         raise SystemExit(f"Database not found: {db_path}")
@@ -188,7 +190,7 @@ def export_api_delta(
         conn = duckdb.connect(str(db_path), read_only=True)
     except duckdb.IOException as exc:
         message = str(exc)
-        if "Could not set lock" not in message and "Conflicting lock" not in message:
+        if not any(text in message for text in ("Could not set lock", "Conflicting lock", "File is already open")):
             raise
         _write_busy_manifest_archive(
             output,
@@ -198,7 +200,7 @@ def export_api_delta(
         )
         return
 
-    with conn:
+    with conn, github_sources(conn, github):
         latest = _latest_complete_date(conn, market)
         if latest is None:
             _write_busy_manifest_archive(
@@ -335,12 +337,13 @@ def export_api_delta(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--market", choices=["cn", "us"], default="cn")
+    parser.add_argument("--market", choices=["cn", "us", "hk", "tw", "de"], default="cn")
     parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--last-sync", required=True, help="Last local version, YYYY-MM-DD")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--max-days", type=int, default=60)
     parser.add_argument("--retry-after", type=int, default=300)
+    parser.add_argument("--github", action="store_true", help="Include only GitHub release sources")
     args = parser.parse_args()
 
     export_api_delta(
@@ -350,6 +353,7 @@ def main() -> None:
         output=args.output,
         max_days=args.max_days,
         retry_after=args.retry_after,
+        github=args.github,
     )
 
 

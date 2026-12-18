@@ -54,6 +54,9 @@ def handler_for(manager, health=None, restart_enabled=False):
             try:
                 if parsed.path == "/api/service":
                     self.respond(200, {"instance_id": instance_id, "restart_supported": restart_enabled})
+                elif parsed.path == "/api/settings":
+                    from simtradedata.config.local_settings import public_settings
+                    self.respond(200, public_settings(manager.data_dir))
                 elif parsed.path == "/api/source-health" and health is not None:
                     self.respond(200, health.snapshot())
                 elif parsed.path == "/api/etfs":
@@ -63,7 +66,7 @@ def handler_for(manager, health=None, restart_enabled=False):
                 elif parsed.path == '/api/exports':
                     from simtradedata.web.exports import export_status
                     self.respond(200, export_status(manager.data_dir))
-                elif parsed.path in {'/api/exports/cn/download', '/api/exports/us/download'}:
+                elif parsed.path in {f'/api/exports/{market}/download' for market in ('cn', 'us', 'hk', 'tw', 'de')}:
                     from simtradedata.web.exports import artifact_path
                     path = artifact_path(manager.data_dir, parsed.path.split('/')[3])
                     if not path.is_file():
@@ -80,18 +83,20 @@ def handler_for(manager, health=None, restart_enabled=False):
                 elif parsed.path == "/api/recommendation":
                     args = parse_qs(parsed.query)
                     symbols = args.get("symbols", [""])[0]
-                    self.respond(200, manager.recommendation(args.get("dataset", ["daily"])[0], symbols.split(",") if symbols else []))
+                    market = args.get("market", ["cn"])[0]
+                    self.respond(200, manager.recommendation(args.get("dataset", ["daily"])[0], symbols.split(",") if symbols else [], **({"market": market} if market != "cn" else {})))
                 elif parsed.path == "/api/overview":
                     args = parse_qs(parsed.query)
                     today = date.today().isoformat()
                     request = validate_request({"dataset": "daily", "mode": "incremental",
                                                 "start_date": args.get("start_date", [(date.today() - timedelta(days=90)).isoformat()])[0],
                                                 "end_date": args.get("end_date", [today])[0],
-                                                "symbols": args.get("symbols", [""])[0].split(",") if args.get("symbols", [""])[0] else []})
+                                                "symbols": args.get("symbols", [""])[0].split(",") if args.get("symbols", [""])[0] else [],
+                                                "market": args.get("market", ["cn"])[0]})
                     include_pcf = args.get("include_pcf", ["1"])[0]
                     if include_pcf not in {"0", "1"}:
                         raise ValueError("include_pcf 应为 0 或 1")
-                    self.respond(200, manager.overview(request["start_date"], request["end_date"], request["symbols"], include_pcf=include_pcf == "1"))
+                    self.respond(200, manager.overview(request["start_date"], request["end_date"], request["symbols"], include_pcf=include_pcf == "1", **({"market": request["market"]} if "market" in request else {})))
                 else:
                     path = (STATIC_DIR / ("index.html" if parsed.path == "/" else parsed.path.lstrip("/"))).resolve()
                     if not path.is_relative_to(STATIC_DIR.resolve()) or not path.is_file():
@@ -102,7 +107,7 @@ def handler_for(manager, health=None, restart_enabled=False):
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(path.read_bytes())
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass  # Page reload can close an in-flight request.
             except (ValueError, TypeError) as error:
                 self.respond(400, {"error": str(error)})
@@ -122,7 +127,15 @@ def handler_for(manager, health=None, restart_enabled=False):
                 if not 0 < length <= 16384 or self.headers.get_content_type() != "application/json":
                     raise ValueError("请求体应为小于 16KB 的 JSON")
                 body = json.loads(self.rfile.read(length))
-                if self.path == "/api/service/restart" and restart_enabled:
+                if self.path == "/api/settings":
+                    from simtradedata.config.local_settings import save_settings
+                    with manager.lock:
+                        if manager.active or manager.restarting:
+                            raise RuntimeError("请先完成当前任务再保存设置")
+                        result = save_settings(body)
+                    self.respond(200, {**result, "active_data_dir": str(manager.data_dir),
+                                       "restart_required": Path(result["data_dir"]) != manager.data_dir})
+                elif self.path == "/api/service/restart" and restart_enabled:
                     if body != {}:
                         raise ValueError("重启不接受自定义命令或参数")
                     with manager.lock:
@@ -171,7 +184,8 @@ def handler_for(manager, health=None, restart_enabled=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=None, help="Port (default: first available from 8765)")
-    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    from simtradedata.utils.paths import get_data_path
+    parser.add_argument("--data-dir", type=Path, default=get_data_path(), help="Data directory; overrides saved settings")
     args = parser.parse_args(argv)
     manager = JobManager(args.data_dir)
     health = SourceHealth(args.data_dir)

@@ -30,6 +30,17 @@ def get_project_root() -> Path:
 
 def get_data_path() -> Path:
     """Get data directory path"""
+    import os
+    from simtradedata.config.local_settings import load_settings
+    configured = os.environ.get("SIMTRADE_DATABASE_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    repository = os.environ.get("SIMTRADE_DATA_DIR")
+    if repository:
+        return Path(repository).expanduser().resolve() / "data"
+    configured = load_settings().get("data_dir")
+    if configured:
+        return Path(configured).expanduser().resolve()
     return get_project_root() / "data"
 
 
@@ -46,6 +57,9 @@ STRATEGIES_PATH = get_strategies_path()
 # DuckDB database paths
 DUCKDB_PATH = DATA_PATH / "cn.duckdb"
 US_DUCKDB_PATH = DATA_PATH / "us.duckdb"
+HK_DUCKDB_PATH = DATA_PATH / "hk.duckdb"
+TW_DUCKDB_PATH = DATA_PATH / "tw.duckdb"
+DE_DUCKDB_PATH = DATA_PATH / "de.duckdb"
 
 
 def safe_rmtree(path: Path) -> None:

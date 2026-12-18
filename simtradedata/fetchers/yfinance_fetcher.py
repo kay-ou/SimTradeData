@@ -149,6 +149,7 @@ class YFinanceFetcher(BaseFetcher):
         symbols: list[str],
         start_date: str,
         end_date: str,
+        workers: int | bool = True,
     ) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
         """
         Batch download OHLCV data and adjust factors from a single yf.download().
@@ -177,7 +178,7 @@ class YFinanceFetcher(BaseFetcher):
                 actions=True,
                 auto_adjust=False,
                 group_by="ticker",
-                threads=True,
+                threads=workers,
                 progress=False,
             )
         except Exception as e:
@@ -695,10 +696,10 @@ class YFinanceFetcher(BaseFetcher):
     # ========================================
 
     def fetch_benchmark(
-        self, start_date: str, end_date: str
+        self, start_date: str, end_date: str, symbol: str = "^GSPC"
     ) -> pd.DataFrame:
         """
-        Fetch S&P 500 benchmark data.
+        Fetch Yahoo benchmark data (S&P 500 by default).
 
         Returns:
             DataFrame with date index and columns: open, high, low, close, volume.
@@ -706,7 +707,7 @@ class YFinanceFetcher(BaseFetcher):
         """
         try:
             raw = yf.download(
-                "^GSPC",
+                symbol,
                 start=start_date,
                 end=end_date,
                 auto_adjust=True,

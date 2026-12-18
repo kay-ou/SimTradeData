@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
 
-export default function useEtfCatalogue(revision) {
+export default function useEtfCatalogue(revision, enabled = true) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const controllerRef = useRef(null);
@@ -23,6 +23,6 @@ export default function useEtfCatalogue(revision) {
       if (reason.name !== 'AbortError') setError(reason.status === 404 ? '当前服务尚未加载ETF目录，请在任务结束后重启管理台。' : reason.message);
     }
   }, []);
-  useEffect(() => { load(); return () => controllerRef.current?.abort(); }, [load, revision]);
+  useEffect(() => { if (enabled) load(); return () => controllerRef.current?.abort(); }, [load, revision, enabled]);
   return { data, error, load };
 }

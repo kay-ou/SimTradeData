@@ -5,6 +5,7 @@ import logging
 
 import pandas as pd
 
+from simtradedata.config.markets import MARKETS, MARKET_SUFFIXES, REGIONAL_MARKETS
 from simtradedata.fetchers.sec_facts import SecFactsFetcher
 from simtradedata.router.exceptions import DataSourceError, NoSourceAvailable
 from simtradedata.router.route_config import DEFAULT_ROUTE_TABLE, FETCHER_REGISTRY
@@ -12,12 +13,7 @@ from simtradedata.utils.paths import US_DUCKDB_PATH
 
 logger = logging.getLogger(__name__)
 
-_MARKET_SUFFIXES = {
-    "SS": "cn",
-    "SZ": "cn",
-    "BJ": "cn",
-    "US": "us",
-}
+_MARKET_SUFFIXES = MARKET_SUFFIXES
 
 
 class SmartRouter:
@@ -57,7 +53,7 @@ class SmartRouter:
             symbol: PTrade format code (e.g. '600000.SS', 'AAPL.US').
 
         Returns:
-            Market identifier: 'cn' or 'us'.
+            Market identifier: 'cn', 'us', 'hk', 'tw' or 'de'.
 
         Raises:
             ValueError: If the suffix is not recognized.
@@ -248,8 +244,11 @@ class SmartRouter:
 
     def get_stock_list(self, market="cn"):
         """Fetch stock list for the given market."""
-
         def fetch_from(fetcher, source_name):
+            if source_name == "yfinance" and market in REGIONAL_MARKETS:
+                from simtradedata.market_update import catalogue
+                from simtradedata.config.local_settings import settings_path
+                return pd.DataFrame(catalogue(market, settings_path().parent / "catalogues" / market))
             result = fetcher.fetch_stock_list()
             if isinstance(result, pd.DataFrame):
                 return result
@@ -265,8 +264,12 @@ class SmartRouter:
             return df["symbol"].tolist()
         return df
 
-    def get_trade_calendar(self, start_date, end_date):
+    def get_trade_calendar(self, start_date, end_date, market="cn"):
         """Fetch trading calendar."""
+        if market != "cn":
+            import exchange_calendars as xc
+            calendar = xc.get_calendar(MARKETS[market]["calendar"], start=start_date, end=end_date)
+            return pd.DataFrame({"date": calendar.sessions.tz_localize(None), "is_trading_day": True})
 
         def fetch_from(fetcher, source_name):
             return fetcher.fetch_trade_calendar(start_date, end_date)
@@ -275,11 +278,13 @@ class SmartRouter:
 
     def get_index_data(self, symbol, start_date, end_date):
         """Fetch index OHLCV data."""
-
+        market = next((market for market, info in MARKETS.items() if info["benchmark"] == symbol), None)
         def fetch_from(fetcher, source_name):
+            if source_name == "yfinance":
+                return fetcher.fetch_benchmark(start_date, end_date, symbol=symbol)
             return fetcher.fetch_index_data(symbol, start_date, end_date)
 
-        return self._try_fetch("index_data", fetch_from, symbol=symbol)
+        return self._try_fetch("index_data", fetch_from, symbol=symbol, market=market)
 
     def get_realtime_quotes(self, symbols):
         """Fetch real-time quotes for multiple stocks."""

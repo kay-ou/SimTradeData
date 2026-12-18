@@ -1,4 +1,4 @@
-中文 | [English](README.md) | [Deutsch](README_de.md)
+简体中文 | [繁體中文（台灣）](README_zh-TW.md) | [繁體中文（香港）](README_zh-HK.md) | [English](README.md) | [Deutsch](README_de.md)
 
 # SimTradeData
 
@@ -10,7 +10,7 @@
 [![Code Style: Black](https://img.shields.io/badge/Code%20Style-Black-000000.svg)](https://github.com/psf/black)
 [![uv](https://img.shields.io/badge/Packaging-uv-261230)](https://docs.astral.sh/uv/)
 
-为[SimTradeLab](https://github.com/kay-ou/SimTradeLab)和SimTradeDesk准备本地回测数据：支持A股、ETF和美股，多源下载到DuckDB，再导出为共享Parquet数据包。
+为[SimTradeLab](https://github.com/kay-ou/SimTradeLab)和SimTradeDesk准备本地回测数据：支持A股及ETF、美股、德国、台湾和香港五个市场，多源下载到DuckDB，再导出为Parquet数据包。
 
 ## 用网页管理数据（推荐）
 
@@ -26,16 +26,16 @@ npm run ui
 npm run ui -- --port 8767
 ```
 
-1. 点击“更新回测数据”：股票和ETF统一补齐，无需逐只选择。
+1. 在“数据市场”选择A股及ETF、美股、德国、台湾或香港，再点击“更新回测数据”，下载并补齐所选市场日线，无需逐只选择；不下载分钟数据。
 2. 已有有效数据自动跳过；下载时显示实时进度，可取消，失败后可继续补齐。
 3. 股票和ETF分别显示已保存数量及日期范围；季度财务和ETF申赎清单位于“其他数据”。
-4. 在“导出回测数据包”生成并下载CN或US包，解压到对应应用的数据目录；不需要在页面输入导出命令或路径。
+4. 在“导出回测数据包”生成并下载CN、US、DE、TW或HK包，解压到对应应用的数据目录；不需要在页面输入导出命令或路径。
 
 更新还会刷新ETF历史净值、份额/申赎汇总、标的指数和带公布日期的汇率资料，保存于`data/etf_research/`；完整导出包携带这些资料和来源证据。默认在行情更新后选择本地ETF池，仅该阶段池仍为空时回退到四只核心ETF。尚未核实的净值公布时点保持缺失，不能作为当日交易信号。
 
-默认使用 `data/cn.duckdb`，可通过 `--data-dir /path/to/data` 指定其他目录。更新判断来自实际数据，不保存下载任务历史。启动时自动安装前端依赖、按需构建，并由uv同步Python依赖。端口从8765开始自动选择可用值，无需手填；以终端显示的地址为准。界面右上角可切换中文、English和Deutsch，首次跟随浏览器语言，之后记住手动选择。
+在设置中选择已有市场数据库的中央目录并填写自己的API凭据，也可通过 `--data-dir /path/to/data` 指定目录。更新判断来自实际数据，不保存下载任务历史。启动时自动安装前端依赖、按需构建，并由uv同步Python依赖。端口从8765开始自动选择可用值，无需手填；以终端显示的地址为准。界面右上角支持简体中文、繁体中文（台湾）、繁体中文（香港）、English和Deutsch，首次跟随浏览器语言，之后记住手动选择。
 
-完整操作、日期范围、质量修补、数据包导出与数据源健康检查见[网页使用指南](docs/WEB_DATA_ADMIN.md)。网页管理沪深股票、ETF日线、季度财务、深市历史PCF和交易日历，并可导出CN/US数据包；美股下载仍使用命令行。
+完整操作、日期范围、质量修补、数据包导出与数据源健康检查见[网页使用指南](docs/WEB_DATA_ADMIN.md)。网页可下载、更新和导出五个市场的日线；季度财务、深市历史PCF和单独交易日历同步仍用于A股。
 
 ## 直接使用现成数据
 

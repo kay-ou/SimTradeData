@@ -16,6 +16,8 @@ import os
 import tempfile
 from pathlib import Path
 
+from simtradedata.market_export import export_market
+from simtradedata.source_policy import github_sources
 from simtradedata.utils.paths import DUCKDB_PATH, US_DUCKDB_PATH
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
@@ -29,6 +31,7 @@ DB_PATHS = {
     "cn": str(DUCKDB_PATH),
     "us": str(US_DUCKDB_PATH),
 }
+DB_PATHS.update({market: str(Path(DUCKDB_PATH).parent / f"{market}.duckdb") for market in ("hk", "tw", "de")})
 
 # Legacy DB names → canonical names (for auto-migration)
 _LEGACY_DB = {
@@ -49,7 +52,7 @@ def _resolve_db(market: str) -> str:
     return canonical
 
 
-def export_to_parquet(db_path: str, output_dir: str, market: str = "cn") -> None:
+def export_to_parquet(db_path: str, output_dir: str, market: str = "cn", github: bool = False) -> None:
     print("=" * 70)
     print(f"SimTradeData Export  [{market.upper()}]")
     print("=" * 70)
@@ -62,7 +65,8 @@ def export_to_parquet(db_path: str, output_dir: str, market: str = "cn") -> None
 
     writer = DuckDBWriter(db_path=db_path)
     try:
-        writer.export_to_parquet(output_dir, market=market)
+        with github_sources(writer.conn, github):
+            export_market(writer, output_dir, market)
 
         output_path = Path(output_dir)
 
@@ -89,7 +93,7 @@ def export_to_parquet(db_path: str, output_dir: str, market: str = "cn") -> None
         writer.close()
 
 
-def export_metadata(db_path: str, output_dir: str, market: str) -> None:
+def export_metadata(db_path: str, output_dir: str, market: str, github: bool = False) -> None:
     destination = Path(output_dir) / "metadata"
     destination.mkdir(parents=True, exist_ok=True)
     writer = DuckDBWriter(db_path=db_path)
@@ -100,7 +104,8 @@ def export_metadata(db_path: str, output_dir: str, market: str) -> None:
             # and DuckDB allocations outside its buffer manager.
             writer.conn.execute("SET memory_limit = ?", [os.environ.get("SIMTRADE_DUCKDB_MEMORY_LIMIT", "1GB")])
             writer.conn.execute("SET threads = 2")
-            writer._export_metadata(stage, market=market)
+            with github_sources(writer.conn, github):
+                writer._export_metadata(stage, market=market)
             for path in stage.iterdir():
                 path.replace(destination / path.name)
     finally:
@@ -114,6 +119,7 @@ def export_delta(
     target_version: str | None = None,
     market: str = "cn",
     base_history_id: str | None = None,
+    github: bool = False,
 ) -> None:
     print("=" * 70)
     print(f"SimTradeData Delta Export  [{market.upper()}]")
@@ -129,13 +135,14 @@ def export_delta(
 
     writer = DuckDBWriter(db_path=db_path)
     try:
-        writer.export_delta(
-            output_dir,
-            base_version=base_version,
-            target_version=target_version,
-            market=market,
-            base_history_id=base_history_id,
-        )
+        with github_sources(writer.conn, github):
+            writer.export_delta(
+                output_dir,
+                base_version=base_version,
+                target_version=target_version,
+                market=market,
+                base_history_id=base_history_id,
+            )
         print(f"\nDone! -> {output_dir}")
     finally:
         writer.close()
@@ -144,7 +151,7 @@ def export_delta(
 def main():
     parser = argparse.ArgumentParser(description="Export DuckDB to Parquet")
     parser.add_argument(
-        "--market", choices=["cn", "us"], default="cn",
+        "--market", choices=["cn", "us", "hk", "tw", "de"], default="cn",
         help="Market to export (default: cn)",
     )
     parser.add_argument(
@@ -171,6 +178,7 @@ def main():
     parser.add_argument(
         "--base-history-id", help="US history_id from the installed package manifest; required after a same-date scope repair",
     )
+    parser.add_argument("--github", action="store_true", help="Export only sources allowed in GitHub data releases")
     args = parser.parse_args()
     if args.metadata_only and (args.delta or args.base_version or args.target_version or args.base_history_id):
         parser.error("--metadata-only cannot be combined with delta options")
@@ -186,7 +194,7 @@ def main():
     output_dir = args.output or f"data/export/{args.market}"
 
     if args.metadata_only:
-        export_metadata(db_path, output_dir, args.market)
+        export_metadata(db_path, output_dir, args.market, github=args.github)
     elif args.delta:
         output_dir = args.output or f"data/export/{args.market}-delta"
         export_delta(
@@ -196,9 +204,10 @@ def main():
             target_version=args.target_version,
             market=args.market,
             base_history_id=args.base_history_id,
+            github=args.github,
         )
     else:
-        export_to_parquet(db_path, output_dir, market=args.market)
+        export_to_parquet(db_path, output_dir, market=args.market, github=args.github)
 
 
 if __name__ == "__main__":

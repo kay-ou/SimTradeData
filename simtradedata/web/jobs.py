@@ -54,8 +54,10 @@ class JobManager:
             if not any(old.iterdir()):
                 old.rmdir()
 
-    def overview(self, start, end, symbols=None, include_pcf=True):
+    def overview(self, start, end, symbols=None, include_pcf=True, market="cn"):
         key = (start, end, tuple(symbols or []))
+        if market != "cn":
+            key += (market,)
         if not include_pcf:
             key += (False,)
         with self.lock:
@@ -68,13 +70,19 @@ class JobManager:
             cached = self.cache.get(key)
             if cached and time.monotonic() - cached[0] < 10:
                 return cached[1]
-            data = inspect_coverage(self.data_dir, start, end, symbols, include_pcf=include_pcf)
+            if market != "cn":
+                from simtradedata.web.market_daily import coverage
+                data = coverage(self.data_dir, market, start, end, symbols or [])
+            else:
+                data = inspect_coverage(self.data_dir, start, end, symbols, include_pcf=include_pcf)
             self.cache[key] = (time.monotonic(), data)
             if len(self.cache) > 30:
                 self.cache.pop(next(iter(self.cache)))
             return data
 
     def _include_etfs(self, request, result, start=None):
+        if request.get("market", "cn") != "cn":
+            return result
         if self.etf_catalogue is not None and request["dataset"] == "daily" and request["mode"] == "auto":
             from simtradedata.etf_research import pending
             selected = request["symbols"] or None
@@ -120,10 +128,20 @@ class JobManager:
                 self.plans.pop(next(iter(self.plans)))
             return {key: value for key, value in plan.items() if key != "before"} | {"plan_id": plan_id}
 
-    def recommendation(self, dataset, symbols):
+    def recommendation(self, dataset, symbols, market="cn"):
         with self.lock:
             if self.active:
                 raise RuntimeError("更新任务运行中，完成后自动检测下一段缺口")
+            if market != "cn":
+                from simtradedata.market_update import completed_session
+                from simtradedata.web.plans import validate_request
+                validate_request({"market": market, "dataset": dataset, "mode": "auto", "symbols": symbols,
+                                  "start_date": "2015-01-01", "end_date": datetime.now().date().isoformat()})
+                request = {"market": market, "dataset": dataset, "mode": "auto", "symbols": symbols,
+                           "start_date": "2015-01-01", "end_date": str(completed_session(market))}
+                result = build_plan(self.data_dir, request)
+                return {key: value for key, value in result.items() if key != "before"} | {
+                    "scope_start": request["start_date"], "scope_end": request["end_date"]}
             result = recommend(self.data_dir, dataset, symbols)
             return self._include_etfs(result['request'], result, result['scope_start'])
 
@@ -142,8 +160,8 @@ class JobManager:
             return self._launch(plan)
 
     def start_export(self, body):
-        if not isinstance(body, dict) or set(body) != {'market'} or body['market'] not in {'cn', 'us'}:
-            raise ValueError('导出只接受 cn 或 us 市场')
+        if not isinstance(body, dict) or set(body) != {'market'} or body['market'] not in {'cn', 'us', 'hk', 'tw', 'de'}:
+            raise ValueError('请选择支持的导出市场')
         plan = {'request': {'dataset': 'export', 'mode': 'full', 'market': body['market'],
                            'start_date': '1990-01-01', 'end_date': datetime.now().date().isoformat(), 'symbols': []},
                 'before': {'datasets': []}, 'unit_count': 7}
@@ -168,6 +186,8 @@ class JobManager:
             self.active = job_id
             self.jobs = [job]
             key = (plan["request"]["start_date"], plan["request"]["end_date"], tuple(plan["request"]["symbols"]))
+            if plan["request"].get("market", "cn") != "cn":
+                key += (plan["request"]["market"],)
             if plan['request']['dataset'] != 'export':
                 self.cache[key] = (time.monotonic(), plan["before"])
             root = Path(__file__).resolve().parents[2]
@@ -218,7 +238,13 @@ class JobManager:
                 job.update(ended_at=now(), exit_code=code)
                 try:
                     request = job["request"]
-                    job["after"] = [] if request['dataset'] == 'export' else summary(inspect_coverage(self.data_dir, request["start_date"], request["end_date"], request["symbols"], include_pcf=request["dataset"] == "pcf"))
+                    if request['dataset'] == 'export':
+                        job["after"] = []
+                    elif request.get("market", "cn") != "cn":
+                        from simtradedata.web.market_daily import coverage
+                        job["after"] = summary(coverage(self.data_dir, request["market"], request["start_date"], request["end_date"], request["symbols"]))
+                    else:
+                        job["after"] = summary(inspect_coverage(self.data_dir, request["start_date"], request["end_date"], request["symbols"], include_pcf=request["dataset"] == "pcf"))
                 except Exception as error:
                     job["logs"].append(f"更新后覆盖检查失败：{error}")
                     if job["status"] == "completed":

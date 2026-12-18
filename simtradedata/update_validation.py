@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 import uuid
 
-import duckdb
 import numpy as np
 import pandas as pd
+from simtradedata.source_policy import open_database
+from simtradedata.config.markets import MARKETS
 
 from simtradedata.web.completeness import INVALID_DAILY, calendar_covers, daily_quality_condition
 from simtradedata.web.coverage import inspect_coverage, trading_dates, quarter_dates
@@ -24,11 +25,11 @@ def completed_session(market):
         return default_end_date().date().isoformat()
     import exchange_calendars as xc
     now = pd.Timestamp.now(tz='UTC')
-    calendar = xc.get_calendar('XNYS')
+    calendar = xc.get_calendar(MARKETS[market]['calendar'])
     schedule = calendar.schedule.loc[str(now.date() - pd.Timedelta(days=35)):str(now.date())]
     closed = schedule[schedule['close'] <= now]
     if closed.empty:
-        raise ValueError('无法确认最近已结束的美股交易日')
+        raise ValueError(f'无法确认最近已结束的 {market.upper()} 交易日')
     return closed.index[-1].date().isoformat()
 
 
@@ -119,15 +120,15 @@ def _daily_symbols(conn, market, end):
     return symbols
 
 
-def _us_trading_dates(start, end):
+def _market_trading_dates(start, end, market):
     import exchange_calendars as xc
-    calendar = xc.get_calendar('XNYS', start=pd.Timestamp(start) - pd.Timedelta(days=7),
+    calendar = xc.get_calendar(MARKETS[market]['calendar'], start=pd.Timestamp(start) - pd.Timedelta(days=7),
                                end=pd.Timestamp(end) + pd.Timedelta(days=7))
     return [str(day.date()) for day in calendar.sessions_in_range(start, end)]
 
 
 def _market_quality_condition(conn, market, benchmark=False):
-    if market == 'us':
+    if market != 'cn':
         # Yahoo supplies OHLCV, but no observed traded amount.
         bad = ("s.open IS NULL OR s.high IS NULL OR s.low IS NULL OR s.close IS NULL OR s.volume IS NULL "
                "OR NOT isfinite(s.open) OR NOT isfinite(s.high) OR NOT isfinite(s.low) OR NOT isfinite(s.close) "
@@ -147,7 +148,7 @@ def _daily_gaps(conn, table, market, start, end, symbols, data_dir, database, ex
             return [{'unit': 'calendar', 'detail': '交易日历未覆盖验收范围，不能确认历史缺口'}]
         days = trading_dates(conn, start, end)
     else:
-        days = _us_trading_dates(start, end)
+        days = _market_trading_dates(start, end, market)
     if not days:
         return []
     if not symbols:
@@ -228,11 +229,11 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                 requested_end = scope.get('end_date') or start
                 empty = False
                 if market == 'cn' and calendar_covers(data_dir,start,requested_end,db_path=database):
-                    with duckdb.connect(str(database), read_only=True) as conn:
+                    with open_database(database, read_only=True) as conn:
                         empty = not trading_dates(conn,start,requested_end)
-                if market == 'us':
+                if market != 'cn':
                     import exchange_calendars as xc
-                    empty = len(xc.get_calendar('XNYS').sessions_in_range(start,requested_end)) == 0
+                    empty = len(xc.get_calendar(MARKETS[market]['calendar']).sessions_in_range(start,requested_end)) == 0
                 check(scope, [] if empty else [{'unit':dataset,'detail':'请求范围尚无已结束的交易日，不能确认完整行情'}])
                 continue
             report['effective_scopes'].append({**scope,'start_date':start,'end_date':end})
@@ -249,14 +250,14 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                 units = scope.get('expected_units', {})
                 if not units:
                     failures.append({'unit':'a_floats','detail':'没有可验收的财务来源单位'})
-                with duckdb.connect(str(database), read_only=True) as conn:
+                with open_database(database, read_only=True) as conn:
                     for day, selected in units.items():
                         present = dict(conn.execute('SELECT symbol,a_floats FROM fundamentals WHERE date=? AND symbol IN (SELECT unnest(?::VARCHAR[]))', [day,selected]).fetchall())
                         failures.extend({'unit':f'{symbol}/{day}','detail':'a_floats 缺失或无效'} for symbol in selected
                                         if symbol not in present or present[symbol] is None or not np.isfinite(present[symbol]) or present[symbol]<0)
             elif dataset == 'industry':
                 from scripts.check_integrity import _stock_universe
-                with duckdb.connect(str(database), read_only=True) as conn:
+                with open_database(database, read_only=True) as conn:
                     selected = symbols or _stock_universe(conn, market, end)[0]
                     present = dict(conn.execute('SELECT symbol,blocks FROM stock_metadata').fetchall())
                     for symbol in selected:
@@ -265,7 +266,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                             failures.append({'unit':symbol,'detail':'行业分类尚未核实'})
             elif dataset in {'fundamentals', 'pcf'}:
                 if dataset == 'fundamentals' and market == 'us':
-                    with duckdb.connect(str(database), read_only=True) as conn:
+                    with open_database(database, read_only=True) as conn:
                         selected = symbols or [row[0] for row in conn.execute('SELECT DISTINCT symbol FROM stocks').fetchall()]
                         present = {row[0] for row in conn.execute('SELECT DISTINCT symbol FROM fundamentals WHERE date BETWEEN ? AND ?', [start,end]).fetchall()}
                     failures.extend({'unit': symbol, 'detail': '所选美股没有可验收的财务记录'} for symbol in selected if symbol not in present)
@@ -282,7 +283,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                         allowed = {'current','check_source'} if scope.get('mode') == 'reparse' else {'current'}
                         missing = [row['date'] for row in item['quarter_imports'] if row['status'] not in allowed]
                     else:
-                        with duckdb.connect(str(database), read_only=True) as conn:
+                        with open_database(database, read_only=True) as conn:
                             failures.extend(_daily_gaps(conn, 'fundamentals', market, start, end, symbols, data_dir, database, quarter_dates(start,end)))
                 if dataset == 'pcf' and not calendar_covers(data_dir, start, end, db_path=database):
                     failures.append({'unit': 'calendar', 'detail': '无法确认PCF应有交易日'})
@@ -303,7 +304,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                 table = tables_by_dataset[dataset]
                 if not database.is_file():
                     raise ValueError('目标数据库不存在')
-                with duckdb.connect(str(database), read_only=True) as conn:
+                with open_database(database, read_only=True) as conn:
                     tables = {row[0] for row in conn.execute('SHOW TABLES').fetchall()}
                     if table not in tables:
                         raise ValueError(f'缺少 {table} 数据表')
@@ -349,7 +350,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                                 raise ValueError('无法核实基准行情的历史交易日')
                             expected = set(trading_dates(conn,start,end))
                         else:
-                            expected = set(_us_trading_dates(start,end))
+                            expected = set(_market_trading_dates(start,end,market))
                         target = max(expected) if expected else None
                         if target and not conn.execute('SELECT COUNT(*) FROM benchmark WHERE date=?', [target]).fetchone()[0]:
                             failures.append({'unit':'benchmark','detail':f'基准行情缺少应有日期 {target}'})
@@ -366,7 +367,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                                 raise ValueError('无法核实状态快照的历史交易日')
                             days = trading_dates(conn,start,end)
                         else:
-                            days = _us_trading_dates(start,end)
+                            days = _market_trading_dates(start,end,market)
                         if days:
                             target = days[-1]
                             present = {row[0] for row in conn.execute("SELECT status_type FROM stock_status WHERE coalesce(TRY_CAST(date AS DATE),try_strptime(date,'%Y%m%d')::DATE)=?", [target]).fetchall()}
@@ -410,7 +411,7 @@ def require_updates(data_dir, scopes, failed_units=(), db_path=None):
 def main():
     parser = argparse.ArgumentParser(description='更新及发布前的强制验收')
     parser.add_argument('--data-dir', required=True, type=Path)
-    parser.add_argument('--market', choices=['cn','us'], required=True)
+    parser.add_argument('--market', choices=['cn','us','hk','tw','de'], required=True)
     parser.add_argument('--export-dir')
     parser.add_argument('--last-sync', type=date.fromisoformat)
     args = parser.parse_args()
@@ -425,7 +426,7 @@ def main():
                       for dataset in datasets)
         if args.market == 'cn':
             from simtradedata.writers.duckdb_writer import cn_stock_filter_sql
-            with duckdb.connect(str(args.data_dir / 'cn.duckdb'), read_only=True) as conn:
+            with open_database(args.data_dir / 'cn.duckdb', read_only=True) as conn:
                 symbols = [row[0] for row in conn.execute(f'''SELECT symbol FROM
                     (SELECT symbol FROM stock_metadata UNION SELECT symbol FROM stocks) universe
                     WHERE {cn_stock_filter_sql('universe.symbol')} ORDER BY symbol''').fetchall()]

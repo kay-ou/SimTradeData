@@ -8,12 +8,13 @@ import SourceHealth from './SourceHealth';
 import RestartButton from './RestartButton';
 import useEtfCatalogue from './useEtfCatalogue';
 import ExportPanel from './ExportPanel';
+import Settings from './Settings';
 
 const iso = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 const today = new Date();
 const previous = new Date(today); previous.setDate(previous.getDate() - 90);
-const initial = { dataset: 'daily', mode: 'auto', start_date: iso(previous), end_date: iso(today), symbols: '' };
-const requestFrom = form => ({ ...form, symbols: form.symbols.split(/[,，\s]+/).filter(Boolean) });
+const initial = { market: 'cn', dataset: 'daily', mode: 'auto', start_date: iso(previous), end_date: iso(today), symbols: '' };
+const requestFrom = ({ market, ...form }) => ({ ...form, ...(market && market !== 'cn' ? { market } : {}), symbols: form.symbols.split(/[,，\s]+/).filter(Boolean) });
 
 export default function App() {
   const [language, setLanguage] = useLanguage();
@@ -29,7 +30,7 @@ export default function App() {
   const [error, setError] = useState('');
   const [coverageError, setCoverageError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const catalogue = useEtfCatalogue(refresh);
+  const catalogue = useEtfCatalogue(refresh, form.market === 'cn');
   const missingEtfs = (catalogue.data?.etfs || []).filter(item => !item.local_daily && !item.local_busy && !['pre_listing','not_established'].includes(item.listing_info?.state));
   const waitingEtfs = (catalogue.data?.etfs || []).filter(item => !item.local_daily && ['pre_listing','not_established'].includes(item.listing_info?.state));
   const active = jobs.find(job => ['running', 'cancelling'].includes(job.status));
@@ -44,6 +45,10 @@ export default function App() {
   const setForm = useCallback(updater => {
     setFormState(updater); setPreview(null); setError('');
   }, []);
+  useEffect(() => {
+    setPreview(null); setRecommendation(null); setError(''); setCoverage(null);
+    setRange({ start_date: '2015-01-01', end_date: iso(today), symbols: [], include_pcf: false });
+  }, [form.market]);
 
   useEffect(() => {
     if ((form.dataset === 'pcf' && !form.symbols.trim()) || autoRange || active || !form.start_date || !form.end_date || form.start_date > form.end_date) return;
@@ -62,7 +67,7 @@ export default function App() {
     const controller = new AbortController();
     let catalogueTimer;
     setPreview(null); setRecommendation(null);
-    const params = new URLSearchParams({ dataset: form.dataset, symbols: requestFrom(form).symbols.join(',') });
+    const params = new URLSearchParams({ dataset: form.dataset, market: form.market, symbols: requestFrom(form).symbols.join(',') });
     api(`/api/recommendation?${params}`, undefined, controller.signal)
       .then(data => {
         setRecommendation(data); setPreview(data); setError('');
@@ -71,18 +76,18 @@ export default function App() {
       })
       .catch(reason => { if (reason.name !== 'AbortError') setError(reason.message); });
     return () => { controller.abort(); clearTimeout(catalogueTimer); };
-  }, [autoRange, form.dataset, form.symbols, active?.id, refresh]);
+  }, [autoRange, form.market, form.dataset, form.symbols, active?.id, refresh]);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    const params = new URLSearchParams({ start_date: range.start_date, end_date: range.end_date, symbols: range.symbols.join(','), include_pcf: range.include_pcf ? '1' : '0' });
+    const params = new URLSearchParams({ market: form.market, start_date: range.start_date, end_date: range.end_date, symbols: range.symbols.join(','), include_pcf: range.include_pcf ? '1' : '0' });
     api(`/api/overview?${params}`, undefined, controller.signal)
       .then(data => { setCoverage(data); setCoverageError(''); })
       .catch(reason => { if (reason.name !== 'AbortError') setCoverageError(reason.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [range, refresh]);
+  }, [form.market, range, refresh]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -151,7 +156,7 @@ export default function App() {
   }
   async function retry(request, resume = false, result) {
     setAutoRange(false);
-    setForm({ ...request, symbols: request.symbols.join(', ') });
+    setForm({ market: 'cn', ...request, symbols: request.symbols.join(', ') });
     if (resume) {
       const failed = result?.failed_units?.filter(row => /^\d{6}\.(SS|SZ|BJ)$/.test(row.unit)).map(row => row.unit) || [];
       if (result?.failed_units?.some(row => row.unit === 'ETF目录')) {
@@ -166,10 +171,10 @@ export default function App() {
   function syncCalendar() {
     setAutoRange(false);
     const request = { dataset: 'calendar', mode: 'auto', start_date: range.start_date, end_date: range.end_date, symbols: [] };
-    setFormState({ ...request, symbols: '' });
+    setFormState({ market: 'cn', ...request, symbols: '' });
     document.getElementById('update-title')?.scrollIntoView({ behavior: 'smooth' });
   }
-  const storedData = <>
+  const storedData = form.market !== 'cn' ? <Coverage data={coverage} loading={loading} error={coverageError} onRefresh={() => setRefresh(value => value + 1)} /> : <>
       <section className="daily-statistics" aria-label={t("已保存的股票与ETF行情")}><h2>{t("已保存的行情")}</h2><p>{t("统计范围：")}{range.start_date}{t(" 至 ")}{range.end_date}{coverage?.busy ? t(" · 更新中，显示已有快照") : ''}</p><div className="daily-stat-grid">{['stock_daily','etf_daily'].map(key => {
         const row = coverage?.datasets?.find(dataset => dataset.key === 'daily')?.categories?.find(category => category.key === key);
         return <article key={key}><h3>{key === 'stock_daily' ? t("股票行情") : t("ETF行情")}</h3>{row ? <><strong>{row.securities.toLocaleString(locale())}{t(" 只 · ")}{row.records.toLocaleString(locale())}{t(" 条日线")}</strong><p>{row.first_date ? t("{0} 至 {1}", [row.first_date, row.last_date]) : t("尚未保存数据")}</p></> : <p>{coverageError ? t("统计读取失败，可在本地数据详情中重试") : t("正在读取统计…")}</p>}{key === 'etf_daily' && <div className="etf-availability">
@@ -185,12 +190,13 @@ export default function App() {
       <details className="coverage-details"><summary>{t("本地数据详情 · 日期缺口与字段检查")}</summary><span className="range-label">{range.start_date} — {range.end_date}</span><Coverage data={coverage} loading={loading} error={coverageError} onRefresh={() => setRefresh(value => value + 1)} onSyncCalendar={syncCalendar} /></details>
   </>;
   return <>
-    <header><div className="header-inner"><a className="brand" href="/">SimTradeData<span>{t("数据管理")}</span></a><select className="language-select" aria-label="Language / Sprache / 语言" value={language} onChange={event => setLanguage(event.target.value)}><option value="zh">中文</option><option value="en">English</option><option value="de">Deutsch</option></select></div></header>
+    <header><div className="header-inner"><a className="brand" href="/">SimTradeData<span>{t("数据管理")}</span></a><select className="language-select" aria-label="Language / Sprache / 语言" value={language} onChange={event => setLanguage(event.target.value)}><option value="zh">简体中文</option><option value="en">English</option><option value="de">Deutsch</option><option value="zh-TW">繁體中文（台灣）</option><option value="zh-HK">繁體中文（香港）</option></select></div></header>
     <main><div className="page-heading"><div><h1>{t("准备回测数据")}</h1><p>{t("股票与ETF一起更新，已有有效数据自动跳过。")}{t("更新完成后，生成并下载下方的数据包。")}</p></div><RestartButton active={Boolean(active) || pending} /></div>
       {!active && <UpdateForm catalogue={catalogue} lastJob={jobs[0]} onRecheck={() => setRefresh(value => value + 1)} onTaskDetails={() => { const details = document.querySelector('#tasks .failures'); if (details) { details.open = true; details.scrollIntoView({ behavior: 'smooth', block: 'center' }); } }} autoRange={autoRange} onAutoRange={selectAutoRange} recommendation={recommendation} form={form} setForm={setForm} preview={preview} onDownload={start} pending={pending} active={Boolean(active)} error={error} onCoverage={viewCoverage} onRepair={repair} />}
       <Tasks jobs={jobs.filter(job => job.request.dataset !== 'export')} onCancel={cancel} onRetry={retry} />
-      <ExportPanel active={active} pending={pending} refresh={refresh} job={jobs.find(job => job.request.dataset === 'export')} onExport={startExport} onCancel={cancel} />
+      <ExportPanel selectedMarket={form.market} active={active} pending={pending} refresh={refresh} job={jobs.find(job => job.request.dataset === 'export')} onExport={startExport} onCancel={cancel} />
       {active ? <details className="background-data"><summary>{t("查看已有数据与数据源")}</summary>{storedData}</details> : storedData}
+      <Settings active={active} />
       <footer>{t("仅连接本机数据目录。最新快照不计入历史覆盖；未发布或不可获取的数据不会被填造。")}</footer>
     </main>
   </>;

@@ -448,9 +448,11 @@ test('running updates focus progress and partial failure offers a real resume ac
   const request={dataset:'daily',mode:'auto',start_date:'2015-01-01',end_date:'2026-11-20',symbols:[]};
   let job={id:'focus-task',request,status:'running',stage:'download',started_at:new Date().toISOString(),message:'正在保存ETF日线',completed:5,total:10,written:7,logs:[],before:[],after:null};
   await page.route('**/api/recommendation?*',route => route.fulfill({json:{request,work_pending:true,existing_records:100,cached_files:1,scope_start:'2015-01-01',scope_end:'2026-11-20'}}));
-  let resumed;
-  await page.route('**/api/plans',route => {
+  let resumed, releasePlans;
+  const plansReady = new Promise(resolve => { releasePlans = resolve; });
+  await page.route('**/api/plans',async route => {
     resumed=route.request().postDataJSON();
+    await plansReady;
     return route.fulfill({json:{request,work_pending:true,plan_id:'resume-failed',existing_records:100,cached_files:1}});
   });
   await page.route('**/api/jobs',route => {
@@ -479,6 +481,11 @@ test('running updates focus progress and partial failure offers a real resume ac
   await expect(page.locator('#tasks .failures')).toHaveAttribute('open','');
   await expect(page.locator('#tasks .failures')).toContainText('159920.SZ');
   await page.getByRole('button',{name:'继续补齐',exact:true}).click();
+  try {
+    await expect(page.getByLabel('证券代码',{exact:true})).toHaveValue('159920.SZ');
+  } finally {
+    releasePlans();
+  }
   await expect(page.locator('.task-status')).toHaveText('运行中');
   expect(resumed).toEqual({...request,symbols:['159920.SZ']});
 });

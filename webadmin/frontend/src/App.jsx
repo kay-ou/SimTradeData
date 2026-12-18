@@ -155,16 +155,17 @@ export default function App() {
     if (value) setFormState(previous => ({ ...previous, mode: 'auto' }));
   }
   async function retry(request, resume = false, result) {
+    const failed = result?.failed_units?.filter(row => /^\d{6}\.(SS|SZ|BJ)$/.test(row.unit)).map(row => row.unit) || [];
+    const retryRequest = resume && request.dataset === 'daily' && failed.length && failed.length <= 100 ? {...request,symbols:failed} : request;
     setAutoRange(false);
-    setForm({ market: 'cn', ...request, symbols: request.symbols.join(', ') });
+    setForm({ market: 'cn', ...retryRequest, symbols: retryRequest.symbols.join(', ') });
     if (resume) {
-      const failed = result?.failed_units?.filter(row => /^\d{6}\.(SS|SZ|BJ)$/.test(row.unit)).map(row => row.unit) || [];
       if (result?.failed_units?.some(row => row.unit === 'ETF目录')) {
         await catalogue.load(true);
         setRefresh(value => value + 1);
       }
       if (request.dataset === 'daily' && !failed.length && result?.failed_units?.some(row => row.unit === 'ETF目录')) return;
-      start(request.dataset === 'daily' && failed.length && failed.length <= 100 ? {...request,symbols:failed} : request);
+      start(retryRequest);
     }
     else document.getElementById('update-title')?.scrollIntoView({ behavior: 'smooth' });
   }

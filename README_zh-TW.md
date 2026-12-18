@@ -78,4 +78,3 @@ uv run python scripts/export_parquet.py
 | WeChat Pay | Alipay |
 |:---:|:---:|
 | <img src="docs/sponsor/WechatPay.png?raw=true" alt="WeChat Pay" width="200"> | <img src="docs/sponsor/AliPay.png?raw=true" alt="Alipay" width="200"> |
-

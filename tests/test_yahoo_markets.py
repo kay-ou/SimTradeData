@@ -101,4 +101,3 @@ def test_corporate_action_receipts_must_match_preserved_events(tmp_path, monkeyp
         with pytest.raises(ValueError, match="corporate|Corporate"):
             download_market("DE", target, "2025-01-01", ["SAP.DE"], ActionsYahoo("SAP.DE"))
         assert (target / "old.txt").read_text() == "original"
-

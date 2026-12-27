@@ -2,8 +2,8 @@ name: Data source health
 
 on:
   schedule:
-    # 07:17 UTC checks the preceding US session; 15:17 checks CN after its grace period.
-    - cron: '17 7,15 * * *'
+    # Friday 15:17 UTC checks CN after its grace period and the preceding US session.
+    - cron: '17 15 * * 5'
   workflow_dispatch:
 
 permissions:

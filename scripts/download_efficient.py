@@ -168,6 +168,23 @@ class EfficientBaoStockDownloader:
             if self.valuation_only:
                 updated = False
 
+                # New listings need their identity and lifecycle before the
+                # release gate can interpret missing bars or historical dates.
+                if not self.skip_metadata and (not is_incremental or needs_metadata):
+                    from simtradedata.utils.code_utils import convert_from_ptrade_code
+                    basic = self.standard_fetcher.fetch_stock_basic(symbol)
+                    expected_code = convert_from_ptrade_code(symbol, "baostock")
+                    if len(basic) != 1 or str(basic.iloc[0]["code"]) != expected_code:
+                        raise ValueError(f"Cannot confirm stock metadata: {symbol}")
+                    record = basic.iloc[0]
+                    self.writer.write_stock_metadata(pd.DataFrame([{
+                        "symbol": symbol, "stock_name": record["code_name"],
+                        "listed_date": record["ipoDate"],
+                        "de_listed_date": record["outDate"] or None,
+                        "security_type": str(record["type"]),
+                        "listing_status": str(record["status"]),
+                    }]))
+
                 # Write valuation data
                 valuation_data = split_data.get("valuation")
                 if valuation_data is not None and not valuation_data.empty:

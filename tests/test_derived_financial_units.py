@@ -1,4 +1,4 @@
-"""Percent debt/equity must retain its units through ROA derivation and export."""
+"""Missing statement inputs and supplied financial values remain distinguishable."""
 
 from types import SimpleNamespace
 
@@ -10,12 +10,10 @@ from simtradedata.writers.duckdb_writer import DuckDBWriter
 
 
 @pytest.mark.parametrize(
-    "debt_equity,expected",
-    [(0.0, 15.0), (150.0, 6.0), (-1.0, 15.0 / 0.99), (-100.0, None), (None, None)],
+    "debt_equity",
+    [0.0, 150.0, -1.0, -100.0, None],
 )
-def test_roa_uses_percent_debt_equity_and_guards_zero_denominator(
-    debt_equity, expected
-):
+def test_debt_equity_alone_cannot_reconstruct_statement_roa(debt_equity):
     with DuckDBWriter(":memory:") as writer:
         writer.write_fundamentals(
             "600519.SS",
@@ -31,11 +29,7 @@ def test_roa_uses_percent_debt_equity_and_guards_zero_denominator(
         roa, roa_ttm = writer.conn.execute(
             "SELECT roa, roa_ttm FROM fundamentals"
         ).fetchone()
-        if expected is None:
-            assert roa is roa_ttm is None
-        else:
-            assert roa == pytest.approx(expected)
-            assert roa_ttm == pytest.approx(expected)
+        assert roa is roa_ttm is None
 
 
 def test_roa_derivation_preserves_source_values_and_symbol_scope():
@@ -61,9 +55,9 @@ def test_roa_derivation_preserves_source_values_and_symbol_scope():
             assert writer.conn.execute(
                 "SELECT symbol, roa, roa_ttm FROM fundamentals ORDER BY symbol"
             ).fetchall() == [
-                ("000001.SZ", 6.0, 6.0),
+                ("000001.SZ", None, None),
                 ("000002.SZ", None, None),
-                ("000003.SZ", 7.5, 7.5),
+                ("000003.SZ", 7.5, None),
             ]
 
 
@@ -76,24 +70,24 @@ def test_unverified_roa_expires_over_all_stored_quarters():
         }, index=dates))
         writer.conn.execute("UPDATE fundamentals SET roa_unverified=TRUE WHERE date='2025-03-31'")
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(None,), (7.,), (8.,), (9.,), (6.,)]
+        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(None,), (7.,), (8.,), (9.,), (None,)]
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_roe_averages_repair_old_window_and_preserve_supplied_ttm(legacy):
+def test_roe_discards_old_average_and_preserves_supplied_ttm(legacy):
     with DuckDBWriter(":memory:") as writer:
         dates = pd.to_datetime(["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31"])
         writer.write_fundamentals("600000.SS", pd.DataFrame({"roe": [4., None, 8., 12., 16.]}, index=dates))
         writer.conn.execute("UPDATE fundamentals SET roe_ttm=10,roe_ttm_derived=? WHERE date='2026-03-31'", [None if legacy else True])
         writer.write_fundamentals("600001.SS", pd.DataFrame({"roe": [16.], "roe_ttm": [7.]}, index=dates[-1:]))
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roe_ttm,roe_ttm_derived FROM fundamentals WHERE symbol='600000.SS' AND date='2026-03-31'").fetchone() == (12., True)
+        assert writer.conn.execute("SELECT roe_ttm,roe_ttm_derived FROM fundamentals WHERE symbol='600000.SS' AND date='2026-03-31'").fetchone() == (None, True)
         assert writer.conn.execute("SELECT roe_ttm,roe_ttm_derived FROM fundamentals WHERE symbol='600001.SS'").fetchone() == (7., False)
         if legacy:
             assert writer.conn.execute("SELECT roe_ttm FROM _legacy_roe_ttm_audit").fetchone() == (10.,)
 
 
-def test_baostock_roa_and_ttm_survive_full_parquet_export(monkeypatch, tmp_path):
+def test_baostock_ratio_only_reports_do_not_invent_roa_or_ttm_on_export(monkeypatch, tmp_path):
     dates = ["2026-03-31", "2026-06-30", "2026-09-30", "2026-12-31"]
 
     def report(quarter, **values):
@@ -167,8 +161,8 @@ def test_baostock_roa_and_ttm_survive_full_parquet_export(monkeypatch, tmp_path)
         ).fetchdf()
         exported = pd.read_parquet(output / "fundamentals" / "600519.SS.parquet")
         for frame in [stored, exported]:
-            assert frame["roa"].tolist() == pytest.approx([4.0, 6.0, 8.0, 10.0])
-            assert frame["roa_ttm"].tolist() == pytest.approx([4.0, 5.0, 6.0, 7.0])
+            assert frame["roa"].isna().all()
+            assert frame["roa_ttm"].isna().all()
 
 
 
@@ -185,7 +179,7 @@ def test_legacy_roa_is_restored_from_source_and_ttm_rebuilt(tmp_path, monkeypatc
             VALUES ('600000.SS','2026-09-30',10,100,10.0/101,10,10.0/101)""")
         writer.compute_derived_fundamentals()
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roa,roa_ttm,roa_derived FROM fundamentals").fetchone() == (5.0, 5.0, False)
+        assert writer.conn.execute("SELECT roa,roa_ttm,roa_derived FROM fundamentals").fetchone() == (5.0, None, False)
 
 
 def test_unknown_legacy_roa_blocks_export_without_changing_data(tmp_path):
@@ -220,11 +214,11 @@ def test_explicit_unknown_roa_repair_keeps_unknown_windows_and_audit(tmp_path, m
         writer.compute_derived_fundamentals()
         writer.compute_derived_fundamentals()
         rows = writer.conn.execute("SELECT roa,roa_ttm FROM fundamentals ORDER BY date").fetchall()
-        assert rows == [(None, None), (5.0, None), (5.0, None), (5.0, None), (5.0, 5.0)]
+        assert rows == [(None, None), (5.0, None), (5.0, None), (5.0, None), (5.0, None)]
         assert writer.conn.execute("SELECT previous_roa,sha256 FROM _cn_roa_repair_audit").fetchone()[0] == 10.0/101
         writer.write_fundamentals("600000.SS", pd.DataFrame({"date": ["2025-03-31"], "roa": [5.0]}))
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(5.0,)] * 5
+        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(None,)] * 5
     with DuckDBWriter(str(tmp_path / "backup.duckdb")) as original:
         assert original.conn.execute("SELECT roa FROM fundamentals ORDER BY date LIMIT 1").fetchone()[0] == 10.0/101
 
@@ -258,7 +252,7 @@ def test_source_roa_matching_old_formula_is_preserved_and_derived_values_refresh
         writer.write_fundamentals("600001.SS", pd.DataFrame({"date":["2026-09-30"], "roe":[20.0]}))
         writer.compute_derived_fundamentals()
         rows = writer.conn.execute("SELECT symbol,roa,roa_ttm FROM fundamentals ORDER BY symbol").fetchall()
-        assert rows == [("600000.SS",10.0/101,7.0),("600001.SS",10.0,10.0)]
+        assert rows == [("600000.SS",10.0/101,7.0),("600001.SS",None,None)]
 
 
 def test_restoring_legacy_roa_refreshes_following_ttm_and_preserves_known_source_ttm(tmp_path, monkeypatch):
@@ -275,7 +269,7 @@ def test_restoring_legacy_roa_refreshes_following_ttm_and_preserves_known_source
                    ('600000.SS','2026-09-30',20,100,10,15,(10+10.0/101)/2)""")
         writer.write_fundamentals("600000.SS", pd.DataFrame({"date":["2026-12-31"], "roa":[12.0], "roa_ttm":[9.0]}))
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(5.0,),(7.5,),(9.0,)]
+        assert writer.conn.execute("SELECT roa_ttm FROM fundamentals ORDER BY date").fetchall() == [(None,),(None,),(9.0,)]
 
 
 
@@ -285,7 +279,7 @@ def test_reimported_source_roa_rebuilds_untracked_legacy_ttm():
             VALUES ('600000.SS','2026-09-30',10,100,10.0/101,10,10.0/101)""")
         writer.write_fundamentals("600000.SS", pd.DataFrame({"date":["2026-09-30"],"roa":[5.0]}))
         writer.compute_derived_fundamentals()
-        assert writer.conn.execute("SELECT roa,roa_ttm FROM fundamentals").fetchone() == (5.0,5.0)
+        assert writer.conn.execute("SELECT roa,roa_ttm FROM fundamentals").fetchone() == (5.0,None)
 
 
 def test_derived_roa_is_cleared_when_inputs_become_invalid():

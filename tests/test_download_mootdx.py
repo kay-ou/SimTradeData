@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -30,6 +31,8 @@ def global_data_sources(monkeypatch):
 class FakeWriter:
     def __init__(self):
         self.exrights_written = None
+        self.conn = Mock()
+        self.conn.execute.return_value.fetchone.return_value = (0,)
 
     def get_max_date(self, table, _symbol):
         if table == "stocks":
@@ -103,8 +106,9 @@ def test_download_stock_data_can_skip_ohlcv_and_fetch_xdxr():
     assert downloader.writer.exrights_written is not None
 
 
+@pytest.mark.parametrize("skip_ohlcv", [True, False])
 def test_default_download_repairs_missing_and_sparse_exrights_without_ohlcv(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, skip_ohlcv
 ):
     symbols = [f"00000{i}.SZ" for i in range(1, 6)]
     fetched = []
@@ -122,7 +126,7 @@ def test_default_download_repairs_missing_and_sparse_exrights_without_ohlcv(
             return symbols
 
         def fetch_daily_data(self, *args):
-            pytest.fail("OHLCV must remain skipped")
+            return pd.DataFrame()
 
         def fetch_xdxr(self, symbol):
             fetched.append(symbol)
@@ -174,13 +178,13 @@ def test_default_download_repairs_missing_and_sparse_exrights_without_ohlcv(
     monkeypatch.setattr(download_mootdx, "MootdxDownloader", Downloader)
     monkeypatch.setattr(download_mootdx, "DEFAULT_DB_PATH", str(db_path))
 
-    download_mootdx.download_all_data(skip_fundamentals=True, skip_bonus_fix=True)
-    assert fetched == symbols[:3]
-    assert batches == [(symbols[:3], False)]
+    download_mootdx.download_all_data(skip_fundamentals=True, skip_bonus_fix=True, skip_ohlcv=skip_ohlcv)
+    assert fetched == symbols
+    assert batches == [(symbols, False)]
 
-    download_mootdx.download_all_data(skip_fundamentals=True, skip_bonus_fix=True)
-    assert fetched == symbols[:3]
-    assert batches == [(symbols[:3], False)]
+    download_mootdx.download_all_data(skip_fundamentals=True, skip_bonus_fix=True, skip_ohlcv=skip_ohlcv)
+    assert fetched == symbols * 2
+    assert batches == [(symbols, False)] * 2
     with DuckDBWriter(str(db_path)) as stored:
         assert stored.conn.execute(
             "SELECT symbol, COUNT(*) FROM exrights GROUP BY symbol ORDER BY symbol"
@@ -475,3 +479,103 @@ def test_cli_cannot_accept_xdxr_success_when_requested_ohlcv_is_missing_or_inval
     monkeypatch.setattr(download_mootdx,'download_all_data',lambda **kwargs:{'failed_units':[]})
     monkeypatch.setattr(update_validation,'completed_session',lambda market:'2026-12-04')
     assert download_mootdx.main([]) == (0 if skip_ohlcv else 1)
+
+
+def test_existing_dense_xdxr_history_does_not_hide_new_events(tmp_path):
+    with DuckDBWriter(str(tmp_path/'cn.duckdb')) as writer:
+        writer.write_exrights('600000.SS', pd.DataFrame({'date':pd.date_range('2026-01-01',periods=4),'bonus_ps':[.123456]*4,'dividend':[.123456]*4}))
+        downloader=object.__new__(MootdxDownloader)
+        downloader.writer=writer
+        downloader.unified_fetcher=FakeUnifiedFetcher()
+        downloader.failed_stocks=[]
+        downloader._reconnect=lambda:None
+        assert downloader.download_stock_data('600000.SS','2026-01-01','2026-06-25',include_ohlcv=False)
+        assert writer.conn.execute("SELECT COUNT(*) FROM exrights").fetchone()[0]==5
+        assert writer.conn.execute("SELECT bonus_ps FROM exrights WHERE date='2026-01-01'").fetchone()[0]==.123456
+
+
+def test_xdxr_outage_is_recorded_as_failure_instead_of_empty_history():
+    class Unavailable(FakeUnifiedFetcher):
+        def fetch_xdxr(self,symbol):
+            raise ConnectionError('source unavailable')
+    downloader=object.__new__(MootdxDownloader)
+    downloader.writer=FakeWriter()
+    downloader.unified_fetcher=Unavailable()
+    downloader.failed_stocks=[]
+    downloader._reconnect=lambda:None
+    assert downloader.download_stock_data('600000.SS','2026-01-01','2026-06-25',include_ohlcv=False) is False
+    assert downloader.failed_stocks==['600000.SS']
+
+
+@pytest.mark.parametrize("existing_bonus, expected_bonus, changed", [(0.123456, 0.123456, False), (0.0, 0.1, True)])
+def test_xdxr_refresh_preserves_precision_and_replaces_placeholders(tmp_path, existing_bonus, expected_bonus, changed):
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.write_exrights("600000.SS", pd.DataFrame({"date": ["2026-06-18"], "bonus_ps": [existing_bonus], "dividend": [existing_bonus]}))
+        downloader = object.__new__(MootdxDownloader)
+        downloader.writer = writer
+        downloader.unified_fetcher = FakeUnifiedFetcher()
+        downloader.failed_stocks = []
+        downloader._reconnect = lambda: None
+        assert downloader.download_stock_data("600000.SS", "2026-01-01", "2026-06-25", include_ohlcv=False) is changed
+        assert writer.conn.execute("SELECT bonus_ps FROM exrights").fetchone()[0] == expected_bonus
+
+
+@pytest.mark.parametrize("existing_bonus", [None, 0.0, 0.123456])
+def test_xdxr_refresh_invalidates_receipt_only_when_events_are_written(tmp_path, monkeypatch, existing_bonus):
+    with DuckDBWriter(str(tmp_path / "cn.duckdb")) as writer:
+        writer.conn.execute("CREATE TABLE _bonus_ps_corrections (symbol TEXT PRIMARY KEY, corrected_at TIMESTAMP, fix_count INTEGER)")
+        writer.conn.execute("INSERT INTO _bonus_ps_corrections VALUES ('600000.SS',CURRENT_TIMESTAMP,1),('000001.SZ',CURRENT_TIMESTAMP,1)")
+        dates = ["2026-01-01"] if existing_bonus is None else ["2026-01-01", "2026-06-18"]
+        bonuses = [0.123456] if existing_bonus is None else [0.123456, existing_bonus]
+        writer.write_exrights("600000.SS", pd.DataFrame({"date": dates, "bonus_ps": bonuses}))
+        downloader = object.__new__(MootdxDownloader)
+        downloader.writer = writer
+        downloader.unified_fetcher = FakeUnifiedFetcher()
+        downloader.failed_stocks = []
+        downloader._reconnect = lambda: None
+        changed = downloader.download_stock_data("600000.SS", "2026-01-01", "2026-06-25", include_ohlcv=False)
+        assert changed is (existing_bonus != 0.123456)
+        receipt = writer.conn.execute("SELECT COUNT(*) FROM _bonus_ps_corrections WHERE symbol='600000.SS'").fetchone()[0]
+        assert receipt == (0 if changed else 1)
+        assert writer.conn.execute("SELECT COUNT(*) FROM _bonus_ps_corrections WHERE symbol='000001.SZ'").fetchone()[0] == 1
+        if not changed:
+            return
+
+        import baostock as bs
+        class Result:
+            def __init__(self):
+                self.rows = iter([["2026-06-17", "10", "10"], ["2026-06-18", "9.875", "9.875"]])
+            def next(self):
+                self.row = next(self.rows, None)
+                return self.row is not None
+            def get_row_data(self):
+                return self.row
+        monkeypatch.setattr(bs, "login", lambda: None)
+        monkeypatch.setattr(bs, "logout", lambda: None)
+        monkeypatch.setattr(bs, "query_history_k_data_plus", lambda *args, **kwargs: Result())
+        assert downloader.fix_exrights_precision() == 1
+        assert writer.conn.execute("SELECT fix_count FROM _bonus_ps_corrections WHERE symbol='600000.SS'").fetchone()[0] == 1
+        assert writer.conn.execute("SELECT bonus_ps FROM exrights WHERE date='2026-06-18'").fetchone()[0] == 0.125
+        assert writer.conn.execute("SELECT bonus_ps FROM exrights WHERE date='2026-01-01'").fetchone()[0] == 0.123456
+
+
+@pytest.mark.parametrize("bonus,previous_close,preclose", [(0.055, 10.0, 9.95), (0.005, 10.0, 10.0), (1.2, 61.46, 60.27)])
+def test_precision_correction_preserves_dividends_within_quote_rounding(tmp_path, monkeypatch, bonus, previous_close, preclose):
+    import baostock as bs
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.write_exrights('600000.SS', pd.DataFrame({'date': ['2026-06-18'], 'bonus_ps': [bonus]}))
+        downloader = object.__new__(MootdxDownloader)
+        downloader.writer = writer
+        class Result:
+            def __init__(self):
+                self.rows = iter([['2026-06-17', str(previous_close), str(previous_close)], ['2026-06-18', str(preclose), str(preclose)]])
+            def next(self):
+                self.row = next(self.rows, None)
+                return self.row is not None
+            def get_row_data(self):
+                return self.row
+        monkeypatch.setattr(bs, 'login', lambda: None)
+        monkeypatch.setattr(bs, 'logout', lambda: None)
+        monkeypatch.setattr(bs, 'query_history_k_data_plus', lambda *args, **kwargs: Result())
+        assert downloader.fix_exrights_precision() == 0
+        assert writer.conn.execute('SELECT bonus_ps FROM exrights').fetchone()[0] == bonus

@@ -536,6 +536,7 @@ def update_fundamentals(data_dir, plan, *, writer=None, download_dir=None, db_pa
     source_checks = {(year, quarter): (checked, digest) for year, quarter, checked, digest in writer.conn.execute(
         "SELECT year,quarter,checked_at,source_sha256 FROM fundamentals_source_checks").fetchall()}
     failures, written, skipped, checked = [], 0, 0, 0
+    updated_symbols = set()
     timings = {"download": 0.0, "parse": 0.0, "write": 0.0}
     with ExitStack() as stack:
         if owns_writer:
@@ -600,8 +601,10 @@ def update_fundamentals(data_dir, plan, *, writer=None, download_dir=None, db_pa
                 try:
                     total_companies = frame["code"].nunique()
                     batch = {}
+                    quarter_symbols = set()
                     for company, (code, group) in enumerate(frame.groupby("code"), 1):
                         symbol = convert_to_ptrade_code(str(code), "qstock")
+                        quarter_symbols.add(symbol)
                         batch[symbol] = group.drop(columns=["code"]).set_index("end_date")
                         if len(batch) == 500 or company == total_companies:
                             count += writer.write_fundamentals_batch(batch)
@@ -616,10 +619,13 @@ def update_fundamentals(data_dir, plan, *, writer=None, download_dir=None, db_pa
                 finally:
                     timings["write"] += time.perf_counter() - started
                 written += count
+                updated_symbols.update(quarter_symbols)
             except Exception as error:
                 failures.append({"unit": day, "detail": str(error)})
                 print(f"{day} 失败：{error}", flush=True)
             emit(stage="write", message=f"财务季度 {day} 已处理", completed=index, total=plan["unit_count"], written=written, current_unit=None, overall_completed=index, overall_total=plan["unit_count"])
+        if written:
+            writer.compute_derived_fundamentals(symbols=sorted(updated_symbols))
         print(f"财务阶段耗时：下载 {timings['download']:.2f} 秒，解析 {timings['parse']:.2f} 秒，入库 {timings['write']:.2f} 秒", flush=True)
         return {"written": written, "skipped": skipped, "checked": checked, "failed_units": failures, "timings": timings}
 

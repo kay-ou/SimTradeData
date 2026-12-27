@@ -365,7 +365,7 @@ class MootdxFetcher(BaseFetcher):
             DataFrame with XDXR records
         """
         if not self._ensure_source_available():
-            return pd.DataFrame()
+            raise ConnectionError("mootdx XDXR source unavailable")
         self._ensure_client()
 
         code = convert_from_ptrade_code(symbol, "mootdx")

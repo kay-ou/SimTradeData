@@ -53,6 +53,7 @@ class FakeSplitter:
 def make_valuation_only_downloader(split_data):
     downloader = EfficientBaoStockDownloader.__new__(EfficientBaoStockDownloader)
     downloader.valuation_only = True
+    downloader.skip_metadata = True
     downloader.status_cache = {}
     downloader.failed_stocks = []
     downloader.writer = FakeWriter()
@@ -312,3 +313,22 @@ def test_stale_lifecycle_rejects_wrong_identity_or_conflicting_market_bars(tmp_p
         result = downloader.refresh_stale_lifecycle(['000004.SZ'])
         assert result['updated'] == 0 and result['failed_units']
         assert writer.conn.execute("SELECT de_listed_date FROM stock_metadata WHERE symbol='000004.SZ'").fetchone()[0] == '2900-01-01'
+
+
+def test_valuation_only_repairs_new_listing_metadata_and_preserves_blocks(tmp_path):
+    from types import SimpleNamespace
+    from simtradedata.writers.duckdb_writer import DuckDBWriter
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("INSERT INTO stock_metadata(symbol,blocks) VALUES ('301661.SZ','{\"zjhhy\":\"制造业\"}')")
+        downloader = make_valuation_only_downloader({
+            'valuation': pd.DataFrame({'pe_ttm':[10.]}, index=pd.to_datetime(['2026-12-25'])),
+            'status': pd.DataFrame(),
+        })
+        downloader.writer = writer
+        downloader.skip_metadata = False
+        basic = pd.DataFrame([{'code':'sz.301661','code_name':'猎奇智能','ipoDate':'2026-12-08','outDate':'','type':'1','status':'1'}])
+        downloader.standard_fetcher = SimpleNamespace(fetch_stock_basic=lambda symbol: basic)
+        result = downloader.download_stock_data('301661.SZ','2015-01-01','2026-12-25')
+        assert result == {'stock_code':'301661.SZ'}
+        row = writer.conn.execute("SELECT stock_name,listed_date,de_listed_date,security_type,listing_status,blocks FROM stock_metadata WHERE symbol='301661.SZ'").fetchone()
+        assert row == ('猎奇智能','2026-12-08',None,'1','1','{"zjhhy":"制造业"}')

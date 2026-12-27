@@ -246,6 +246,18 @@ class MootdxAffairFetcher:
         for col in numeric_cols:
             result[col] = pd.to_numeric(result[col], errors="coerce")
 
+        # Financial statements without current asset/liability buckets cannot
+        # supply these non-financial ratios. TDX uses zero for unavailable data.
+        if num_columns > 54:
+            financial_balance = (
+                (pd.to_numeric(raw_df.iloc[:, 40], errors="coerce").to_numpy() > 0)
+                & (pd.to_numeric(raw_df.iloc[:, 21], errors="coerce").to_numpy() == 0)
+                & (pd.to_numeric(raw_df.iloc[:, 54], errors="coerce").to_numpy() == 0)
+            )
+            for field in ("current_ratio", "quick_ratio", "gross_income_ratio", "current_assets_turnover_rate"):
+                if field in result:
+                    result.loc[financial_balance, field] = float("nan")
+
         logger.info(f"Converted to PTrade format: {len(result)} rows, {len(result.columns)} columns")
         return result
 

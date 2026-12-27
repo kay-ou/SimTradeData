@@ -315,3 +315,10 @@ def test_server_without_stock_metadata_is_skipped(monkeypatch):
     fetcher.login()
     assert connected == ["old", "bad", "good"]
     assert client.server == ("good", 80)
+
+
+def test_xdxr_unavailable_source_raises_instead_of_returning_empty(monkeypatch):
+    fetcher = MootdxFetcher()
+    monkeypatch.setattr(fetcher, "_ensure_source_available", lambda: False)
+    with pytest.raises(ConnectionError, match="XDXR source unavailable"):
+        MootdxFetcher.fetch_xdxr.__wrapped__(fetcher, "600000.SS")

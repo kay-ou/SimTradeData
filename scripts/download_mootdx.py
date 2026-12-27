@@ -33,6 +33,7 @@ from simtradedata.config.field_mappings import (  # noqa: E402
 from simtradedata.fetchers.mootdx_unified_fetcher import MootdxUnifiedFetcher  # noqa: E402
 from simtradedata.router import SmartRouter  # noqa: E402
 from simtradedata.utils.process_lock import ProcessLock  # noqa: E402
+from simtradedata.web.daily_categories import is_exchange_etf  # noqa: E402
 from simtradedata.writers.duckdb_writer import DEFAULT_DB_PATH, DuckDBWriter  # noqa: E402
 
 # Configuration
@@ -162,32 +163,42 @@ class MootdxDownloader:
                 except Exception as e:
                     logger.warning(f"Failed to fetch OHLCV for {symbol}: {e}")
 
-            # --- XDXR: download if missing or suspiciously sparse for this symbol ---
-            exr_max = self.writer.get_max_date("exrights", symbol)
-            needs_xdxr = not exr_max
-            if exr_max:
-                exr_count = self.writer.conn.execute(
-                    "SELECT COUNT(*) FROM exrights WHERE symbol = ?", [symbol]
-                ).fetchone()[0]
-                if exr_count < 3:
-                    logger.info(
-                        f"XDXR for {symbol} has only {exr_count} events (max_date={exr_max}), "
-                        f"re-downloading to fill potential gaps"
-                    )
-                    needs_xdxr = True
-            if needs_xdxr:
-                try:
-                    xdxr_df = self.unified_fetcher.fetch_xdxr(symbol)
-                    if not xdxr_df.empty:
-                        exrights = self._convert_xdxr_to_exrights(xdxr_df)
+            # Refresh XDXR even when existing history and prices are current.
+            try:
+                xdxr_df = self.unified_fetcher.fetch_xdxr(symbol)
+                if not xdxr_df.empty:
+                    exrights = self._convert_xdxr_to_exrights(xdxr_df)
+                    if not exrights.empty:
+                        exrights = exrights[exrights["date"] <= pd.Timestamp(end_date)]
+                        if self.writer.get_max_date("exrights", symbol):
+                            # Preserve precision corrections; replace zero placeholders.
+                            existing = self.writer.conn.execute(
+                                "SELECT date FROM exrights WHERE symbol = ? AND "
+                                "(COALESCE(allotted_ps, 0) <> 0 OR COALESCE(rationed_ps, 0) <> 0 "
+                                "OR COALESCE(rationed_px, 0) <> 0 OR COALESCE(bonus_ps, 0) <> 0 "
+                                "OR COALESCE(dividend, 0) <> 0)", [symbol]
+                            ).fetchall()
+                            dates = {pd.Timestamp(row[0]) for row in existing}
+                            exrights = exrights[~exrights["date"].isin(dates)]
                         if not exrights.empty:
                             self.writer.write_exrights(symbol, exrights)
+                            # New events make any symbol-wide precision receipt stale.
+                            receipts = self.writer.conn.execute(
+                                "SELECT COUNT(*) FROM information_schema.tables "
+                                "WHERE table_name='_bonus_ps_corrections'"
+                            ).fetchone()[0]
+                            if receipts:
+                                self.writer.conn.execute(
+                                    "DELETE FROM _bonus_ps_corrections WHERE symbol=?", [symbol]
+                                )
                             downloaded = True
-                except (socket.timeout, ConnectionError):
-                    logger.warning(f"Connection error fetching XDXR for {symbol}, reconnecting")
-                    self._reconnect()
-                except Exception as e:
-                    logger.warning(f"Failed to fetch XDXR for {symbol}: {e}")
+            except (socket.timeout, ConnectionError):
+                logger.warning(f"Connection error fetching XDXR for {symbol}, reconnecting")
+                self.failed_stocks.append(symbol)
+                self._reconnect()
+            except Exception as e:
+                logger.warning(f"Failed to fetch XDXR for {symbol}: {e}")
+                self.failed_stocks.append(symbol)
 
             return downloaded
 
@@ -463,7 +474,11 @@ class MootdxDownloader:
                 if derived_div < 0:
                     derived_div = 0.0
 
-                if abs(derived_div - ev["bonus_ps"]) > 0.001:
+                # Both quoted prices can be rounded to the market price step.
+                # Do not replace a finer dividend within that uncertainty.
+                price_step = 0.001 if is_exchange_etf(symbol) else 0.01
+                rounding_error = price_step * (1.0 + m) / 2.0 + 0.00005
+                if abs(derived_div - ev["bonus_ps"]) > max(0.001, rounding_error):
                     all_fixes.append(
                         (symbol, ex_date.strftime("%Y-%m-%d"), derived_div)
                     )
@@ -590,21 +605,11 @@ def download_all_data(
             skip_stock_download = skip_ohlcv
             extras_stock_pool = None
             if skip_ohlcv:
-                # Match download_stock_data's missing/sparse XDXR repair rule.
-                missing = downloader.writer.conn.execute("""
-                    SELECT DISTINCT s.symbol FROM stocks s
-                    LEFT JOIN (
-                        SELECT symbol, COUNT(*) AS event_count
-                        FROM exrights GROUP BY symbol
-                    ) x ON s.symbol = x.symbol
-                    WHERE COALESCE(x.event_count, 0) < 3
-                    ORDER BY s.symbol
-                """).fetchall()
-                extras_stock_pool = [row[0] for row in missing]
-                print(
-                    f"\nSkipping mootdx OHLCV; extras need coverage for "
-                    f"{len(extras_stock_pool)} symbols"
-                )
+                stored = downloader.writer.conn.execute(
+                    "SELECT DISTINCT symbol FROM stocks ORDER BY symbol"
+                ).fetchall()
+                extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored})
+                print(f"\nSkipping mootdx OHLCV; refreshing XDXR for {len(extras_stock_pool)} symbols")
             elif global_max_date:
                 # Check if there's any new trading day since global_max_date
                 # by fetching a single stock's data for the date range
@@ -639,50 +644,12 @@ def download_all_data(
                             f"({latest_ratio:.1%}), downloading missing rows..."
                         )
                     else:
-                        # OHLCV is current, check exrights coverage.
-                        stock_count = downloader.writer.conn.execute(
-                            "SELECT COUNT(DISTINCT symbol) FROM stocks"
-                        ).fetchone()[0]
-                        exr_count = downloader.writer.conn.execute(
-                            "SELECT COUNT(DISTINCT symbol) FROM exrights"
-                        ).fetchone()[0]
-
-                        if exr_count >= stock_count * 0.9:
-                            print(
-                                "\nStocks data already up to date "
-                                f"(max_date: {global_max_date})"
-                            )
-                            print(f"Exrights coverage: {exr_count}/{stock_count} stocks")
-                            print(
-                                "No new trading days since last update, "
-                                "skipping stock download."
-                            )
-                            skip_stock_download = True
-                        else:
-                            # Only process stocks missing exrights
-                            missing = downloader.writer.conn.execute("""
-                                SELECT DISTINCT s.symbol FROM stocks s
-                                LEFT JOIN (SELECT DISTINCT symbol FROM exrights) x
-                                    ON s.symbol = x.symbol
-                                WHERE x.symbol IS NULL
-                            """).fetchall()
-                            extras_stock_pool = [row[0] for row in missing]
-                            from simtradedata.utils.code_utils import is_etf_code
-
-                            etf_count = sum(
-                                1 for s in extras_stock_pool if is_etf_code(s)
-                            )
-                            print(f"\nOHLCV up to date (max_date: {global_max_date})")
-                            print(
-                                f"But exrights incomplete ({exr_count}/{stock_count}), "
-                                f"downloading extras..."
-                            )
-                            print(
-                                f"  Missing: {len(extras_stock_pool)} "
-                                f"({etf_count} ETFs, "
-                                f"{len(extras_stock_pool) - etf_count} stocks)"
-                            )
-                            skip_stock_download = True
+                        skip_stock_download = True
+                        stored = downloader.writer.conn.execute(
+                            "SELECT DISTINCT symbol FROM stocks ORDER BY symbol"
+                        ).fetchall()
+                        extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored})
+                        print(f"\nOHLCV up to date (max_date: {global_max_date}); refreshing XDXR")
 
             if not skip_stock_download:
                 # Resume: prioritize stocks needing backfill
@@ -738,7 +705,7 @@ def download_all_data(
                     f"{len(stock_pool) - total_success} skipped/failed"
                 )
 
-            # Download extras (adjust factors / exrights) for stocks missing them
+            # Refresh extras independently of OHLCV freshness
             if extras_stock_pool:
                 batches = [
                     extras_stock_pool[i : i + BATCH_SIZE]

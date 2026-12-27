@@ -118,3 +118,23 @@ class TestParseTdxDayFileHistoryStart:
         df = import_tdx_day.parse_tdx_day_file(data)
         assert len(df) == 1
         assert df.iloc[0]["date"] == pd.Timestamp("2026-01-01")
+
+
+def test_incremental_public_import_refreshes_restricted_rows_only(tmp_path):
+    from simtradedata.source_policy import ensure_daily_sources, github_sources
+    importer = import_tdx_day.TdxDayImporter(str(tmp_path / 'cn.duckdb'))
+    try:
+        frame = pd.DataFrame({'date': pd.to_datetime(['2026-12-08', '2026-12-09']),
+                              'open': 1., 'high': 1., 'low': 1., 'close': 1., 'volume': 100, 'money': 100.})
+        importer.import_stock('301661.SZ', frame)
+        ensure_daily_sources(importer.writer.conn)
+        importer.writer.conn.execute("INSERT INTO daily_sources VALUES ('301661.SZ','2026-12-08','hithink',CURRENT_TIMESTAMP,FALSE)")
+        frame['close'] = 2.
+        frame['high'] = 2.
+        assert importer.import_stock('301661.SZ', frame) == 1
+        assert importer.writer.conn.execute('SELECT close FROM stocks ORDER BY date').fetchall() == [(2.,), (1.,)]
+        with github_sources(importer.writer.conn):
+            assert importer.writer.conn.execute('SELECT COUNT(*) FROM stocks').fetchone()[0] == 2
+        assert importer.import_stock('301661.SZ', frame) == 0
+    finally:
+        importer.writer.close()

@@ -4,57 +4,86 @@ TTM (Trailing Twelve Months) indicator calculator
 This module provides utilities to calculate TTM indicators from quarterly data.
 """
 
-import logging
 import pandas as pd
 
 from simtradedata.utils.sampling import quarter_end_date
 
-logger = logging.getLogger(__name__)
+def calculate_ttm_indicators(df: pd.DataFrame, periods: int = 4) -> pd.DataFrame:
+    """Calculate TTM from cumulative statements and exact prior-year reports.
 
-
-def calculate_ttm_indicators(
-    df: pd.DataFrame, periods: int = 4
-) -> pd.DataFrame:
+    Missing statements yield NaN. Ratios alone cannot reconstruct a TTM value.
     """
-    Calculate TTM (Trailing Twelve Months) indicators
-    
-    Args:
-        df: DataFrame with quarterly data, must have 'end_date' column
-        periods: Number of periods for rolling calculation (default 4 for TTM)
-    
-    Returns:
-        DataFrame with TTM fields added
-    """
+    if periods != 4:
+        raise ValueError("TTM requires twelve months (four quarters)")
     if df.empty:
-        logger.warning("Empty DataFrame provided to calculate_ttm_indicators")
         return df
-    
-    if len(df) < periods:
-        logger.warning(
-            f"Not enough data for TTM calculation (need {periods} periods, got {len(df)})"
-        )
-        # Still return the dataframe with NaN for TTM fields
-    
-    # Make a copy to avoid modifying original
     result = df.copy()
-    
-    # Ensure sorted by end_date (handle both column and index cases)
-    if 'end_date' in result.columns:
-        result = result.sort_values('end_date')
-    elif result.index.name == 'end_date' or isinstance(result.index, pd.DatetimeIndex):
-        result = result.sort_index()
-    
-    # Calculate TTM for ratio fields (use rolling mean)
-    for field in ('roe', 'roa', 'net_profit_ratio', 'gross_income_ratio'):
-        if field in result.columns:
-            result[f'{field}_ttm'] = result[field].rolling(
-                window=periods, min_periods=periods
-            ).mean()
-    
-    # Note: roa_ebit_ttm and roic require additional data not available from these APIs
-    # These will be left as NaN for now
-    
-    logger.debug(f"Calculated TTM indicators for {len(result)} rows")
+    date_column = next((name for name in ("end_date", "date") if name in result), None)
+    result = result.sort_values(date_column) if date_column else result.sort_index()
+    dates = pd.DatetimeIndex(
+        pd.to_datetime(result[date_column] if date_column else result.index)
+    )
+    group_column = next((name for name in ("symbol", "code") if name in result), None)
+    groups = result[group_column].to_numpy() if group_column else [""] * len(result)
+    keys = pd.MultiIndex.from_arrays([groups, dates])
+    if keys.has_duplicates:
+        raise ValueError("Duplicate reporting periods for the same security")
+    previous = pd.MultiIndex.from_arrays([groups, dates - pd.DateOffset(years=1)])
+    annual = pd.MultiIndex.from_arrays(
+        [groups, pd.to_datetime(dates.year - 1, format="%Y") + pd.offsets.YearEnd()]
+    )
+
+    def values(field):
+        if field not in result:
+            return pd.Series(float("nan"), index=result.index)
+        return pd.to_numeric(result[field], errors="coerce").replace(
+            [float("inf"), -float("inf")], float("nan")
+        )
+
+    def ttm(field):
+        current = values(field)
+        lookup = pd.Series(current.to_numpy(), index=keys)
+        prior_year = pd.Series(lookup.reindex(annual).to_numpy(), index=result.index)
+        prior_period = pd.Series(
+            lookup.reindex(previous).to_numpy(), index=result.index
+        )
+        return current.where(dates.month == 12, current + prior_year - prior_period)
+
+    profit, revenue, cost = (
+        ttm("net_profit"),
+        ttm("operating_revenue"),
+        ttm("operating_cost"),
+    )
+    equity = values("se_without_mi").fillna(
+        values("total_shareholder_equity") - values("minority_interests")
+    )
+    parent_profit = ttm("np_parent_company_owners")
+    assets = values("total_assets")
+    ratios = {
+        "roe": parent_profit / equity.replace(0, float("nan")) * 100,
+        "roa": profit / assets.replace(0, float("nan")) * 100,
+        "net_profit_ratio": profit / revenue.replace(0, float("nan")) * 100,
+        "gross_income_ratio": (revenue - cost) / revenue.replace(0, float("nan")) * 100,
+    }
+    financial_balance = (
+        (values("total_assets") > 0)
+        & (values("total_current_assets") == 0)
+        & (values("total_current_liability") == 0)
+    )
+    ratios["gross_income_ratio"] = ratios["gross_income_ratio"].mask(financial_balance)
+    inputs_available = {
+        "roe": parent_profit.notna() & equity.notna(),
+        "roa": profit.notna() & assets.notna(),
+        "net_profit_ratio": profit.notna() & revenue.notna(),
+        "gross_income_ratio": (revenue.notna() & cost.notna()) | financial_balance,
+    }
+    for field, value in ratios.items():
+        target = field + "_ttm"
+        if field in result or value.notna().any() or target in result:
+            # Retain supplied values only where this indicator's inputs are absent.
+            result[target] = value.replace(
+                [float("inf"), -float("inf")], float("nan")
+            ).where(inputs_available[field], values(target))
     return result
 
 

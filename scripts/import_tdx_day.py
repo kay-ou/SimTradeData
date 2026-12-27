@@ -361,6 +361,22 @@ class TdxDayImporter:
                     self.stats["records_backfilled"] += len(df_mid)
                 df = pd.concat([df_backfill, df_mid, df_new], ignore_index=True)
 
+        refreshed = 0
+        if not self.full_import:
+            # A public source must replace restricted rows before they can ship.
+            exists = self.writer.conn.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name='daily_sources'"
+            ).fetchone()[0]
+            if exists:
+                restricted = self.writer.conn.execute(
+                    "SELECT date FROM daily_sources WHERE symbol=? AND NOT github_allowed", [symbol]
+                ).fetchall()
+                dates = {pd.Timestamp(row[0]) for row in restricted}
+                refresh = df[df["date"].isin(dates)]
+                if not refresh.empty:
+                    refreshed = self.writer.write_market_data(symbol, refresh.set_index("date"))
+                    df = df[~df["date"].isin(dates)]
+
         # Set date as index for writer
         df = df.set_index("date")
 
@@ -368,7 +384,7 @@ class TdxDayImporter:
         # rows only. Replacing every existing row on each full-history scan is
         # what inflated the DuckDB file and data_change_log. An explicit
         # --full import keeps the overwrite behavior.
-        written = self.writer.write_market_data(
+        written = refreshed + self.writer.write_market_data(
             symbol, df, insert_only=not self.full_import
         )
         self.stats["records_imported"] += written

@@ -130,10 +130,12 @@ _TOTAL_SHARES_SQL = "COALESCE(v.total_shares, f.total_shares)"
 
 
 def _fundamental_ttm_sql(field: str, market: str) -> str:
-    if market == "us":
-        # A mean of quarterly margins is not a weighted, full-year margin.
-        return f"{field}_ttm"
-    return f"AVG({field}) OVER (PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)"
+    return f"{field}_ttm"
+
+
+def _cn_ttm_sql(field: str) -> str:
+    """Gpcw income statements are cumulative within each reporting year."""
+    return f"CASE WHEN month(c.date)=12 THEN c.{field} ELSE c.{field}+a.{field}-p.{field} END"
 
 
 def _us_history_filter(symbol: str, date: str) -> str:
@@ -1530,11 +1532,38 @@ class DuckDBWriter:
     # Derived fields
     # ========================================
 
+    def _check_cn_fundamental_periods(self) -> None:
+        """Reject historical holes before publishing a CN fundamentals package."""
+        actual = {
+            pd.Timestamp(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT date FROM fundamentals WHERE "
+                + self._cn_stock_filter_sql()
+            ).fetchall()
+        }
+        known = set(actual)
+        for path in (self.db_path.parent / "mootdx_financial").glob("gpcw????????.zip"):
+            day = pd.to_datetime(path.stem[4:], format="%Y%m%d", errors="coerce")
+            if pd.notna(day) and day.is_quarter_end:
+                known.add(day)
+        for year, quarter in self.get_completed_fundamental_quarters():
+            known.add(pd.Period(year=year, quarter=quarter, freq="Q").end_time.normalize())
+        if not known:
+            return
+        expected = set(pd.date_range(min(known), max(known), freq="QE"))
+        missing = sorted(expected - actual)
+        if missing:
+            dates = ", ".join(day.date().isoformat() for day in missing)
+            raise DataQualityError(
+                f"财务报告期缺失：{dates}；请重新导入季度财务数据后再发布"
+            )
+
     def _restore_legacy_roa(self, symbol_filter: str, *, allow_unknown: bool = False) -> None:
         """Resolve suspicious untracked old-formula values from local source files."""
         suspects = self.conn.execute(f"""
             SELECT symbol, date, roa FROM fundamentals
             WHERE roa_derived IS NULL AND roa IS NOT NULL
+              AND (net_profit IS NULL OR total_assets IS NULL)
               AND roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
               AND debt_equity_ratio NOT IN (-100, -1, 0)
               AND isfinite(roa) AND isfinite(roe) AND isfinite(debt_equity_ratio)
@@ -1610,115 +1639,95 @@ class DuckDBWriter:
             self.conn.unregister("_restored_roa")
 
     def compute_derived_fundamentals(self, symbols: list[str] | None = None) -> None:
-        """
-        Fill roa, roe_ttm, roa_ttm from existing fundamentals data.
-
-        - roa = roe / (1 + debt_equity_ratio / 100), with debt/equity in percent
-        - roe_ttm = rolling 4-quarter average of roe
-        - roa_ttm = rolling 4-quarter average of roa
-
-        When symbols is provided, only compute for those symbols (used by
-        delta exports to avoid full-table window function recomputation).
-        """
+        """Derive CN indicators from matching statement periods, never row windows."""
         symbol_filter = ""
-        sub_where = ""
         if symbols:
-            symbols_clause = self._symbols_in_clause(symbols)
-            symbol_filter = f"AND symbol IN ({symbols_clause})"
-            sub_where = f"WHERE fundamentals.symbol IN ({symbols_clause})"
-
-        self._restore_legacy_roa(symbol_filter)
-
-        # Old databases did not distinguish supplied and calculated ROE TTM.
-        # Preserve those unclassified values for audit before replacing them
-        # with an explicitly derived average. Reimported source values are FALSE.
-        legacy = self.conn.execute(f"""SELECT symbol,date,roe_ttm FROM fundamentals
-            WHERE roe_ttm_derived IS NULL AND roe_ttm IS NOT NULL {symbol_filter}""").fetchdf()
+            symbol_filter = f"AND c.symbol IN ({self._symbols_in_clause(symbols)})"
+        self._restore_legacy_roa(symbol_filter.replace("c.symbol", "symbol"))
+        legacy = self.conn.execute(
+            "SELECT symbol,date,roe_ttm FROM fundamentals WHERE roe_ttm_derived IS NULL AND roe_ttm IS NOT NULL "
+            + symbol_filter.replace("c.symbol", "symbol")
+        ).fetchdf()
         if not legacy.empty:
-            self.conn.execute("""CREATE TABLE IF NOT EXISTS _legacy_roe_ttm_audit (
-                symbol VARCHAR, date DATE, roe_ttm DOUBLE,
-                reason VARCHAR DEFAULT 'unclassified legacy value',
-                PRIMARY KEY(symbol,date))""")
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS _legacy_roe_ttm_audit (
+                symbol VARCHAR,date DATE,roe_ttm DOUBLE,
+                reason VARCHAR DEFAULT 'unclassified legacy value',PRIMARY KEY(symbol,date))"""
+            )
             self.conn.register("_legacy_roe_ttm", legacy)
             try:
-                self.conn.execute("""INSERT OR IGNORE INTO _legacy_roe_ttm_audit(symbol,date,roe_ttm)
-                    SELECT * FROM _legacy_roe_ttm""")
-                self.conn.execute("""UPDATE fundamentals f SET roe_ttm=NULL,roe_ttm_derived=TRUE
-                    FROM _legacy_roe_ttm old WHERE f.symbol=old.symbol AND f.date=old.date""")
-                self._record_symbol_changes("fundamentals", legacy)
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO _legacy_roe_ttm_audit(symbol,date,roe_ttm) SELECT * FROM _legacy_roe_ttm"
+                )
             finally:
                 self.conn.unregister("_legacy_roe_ttm")
-
-        # Convert percent debt/equity into a ratio before deriving missing ROA.
-        self.conn.execute(f"""
-            UPDATE fundamentals
-            SET roa = CASE WHEN roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
-                                AND isfinite(roe) AND isfinite(debt_equity_ratio)
-                                AND debt_equity_ratio != -100
-                           THEN roe / (1 + debt_equity_ratio / 100) END,
-                roa_derived = TRUE
-            WHERE ((roa IS NULL AND roa_unverified IS DISTINCT FROM TRUE
-                    AND roe IS NOT NULL AND debt_equity_ratio IS NOT NULL
-                    AND debt_equity_ratio != -100) OR roa_derived = TRUE)
-              {symbol_filter}
-        """)
-
-        # roe_ttm / roa_ttm = rolling 4-quarter average.
-        # The outer UPDATE aliases fundamentals as "f", so the symbol
-        # filter must reference "f.symbol" rather than "symbol".
-        outer_symbol_filter = ""
-        if symbols:
-            outer_symbol_filter = f"AND f.symbol IN ({symbols_clause})"
-
-        self.conn.execute(f"""
-            UPDATE fundamentals f
-            SET
-                roe_ttm = sub.roe_ttm, roe_ttm_derived = TRUE
-            FROM (
-                SELECT
-                    symbol, date,
-                    AVG(roe) OVER w AS roe_ttm
-                FROM fundamentals
-                {sub_where}
-                WINDOW w AS (
-                    PARTITION BY symbol
-                    ORDER BY date
-                    ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                )
-            ) sub
-            WHERE f.symbol = sub.symbol
-              AND f.date = sub.date
-              AND (f.roe_ttm IS NULL OR f.roe_ttm_derived=TRUE)
-              {outer_symbol_filter}
-        """)
-
-        self.conn.execute(f"""
-            UPDATE fundamentals f SET roa_ttm=sub.roa_ttm, roa_ttm_derived=TRUE
-            FROM (
-                SELECT symbol, date, CASE WHEN COUNT(*) FILTER (WHERE roa_unverified=TRUE) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) > 0 THEN NULL ELSE AVG(roa) OVER (
-                    PARTITION BY symbol ORDER BY date ROWS BETWEEN 3 PRECEDING AND CURRENT ROW
-                ) END AS roa_ttm FROM fundamentals {sub_where}
-            ) sub
-            WHERE f.symbol=sub.symbol AND f.date=sub.date
-              AND (f.roa_ttm IS NULL OR f.roa_ttm_derived=TRUE)
-              {outer_symbol_filter}
-        """)
-
-        count_filter = f"WHERE symbol IN ({symbols_clause})" if symbols else ""
-        updated = self.conn.execute(f"""
-            SELECT
-                SUM(CASE WHEN roa IS NOT NULL THEN 1 ELSE 0 END),
-                SUM(CASE WHEN roe_ttm IS NOT NULL THEN 1 ELSE 0 END),
-                SUM(CASE WHEN roa_ttm IS NOT NULL THEN 1 ELSE 0 END)
-            FROM fundamentals
-            {count_filter}
-        """).fetchone()
-        updated = tuple(value or 0 for value in updated)
-        logger.info(
-            f"Derived fundamentals: roa={updated[0]:,} roe_ttm={updated[1]:,} roa_ttm={updated[2]:,}"
+        parent_ttm = _cn_ttm_sql("np_parent_company_owners")
+        profit_ttm = _cn_ttm_sql("net_profit")
+        revenue_ttm = _cn_ttm_sql("operating_revenue")
+        cost_ttm = _cn_ttm_sql("operating_cost")
+        ebit_ttm = _cn_ttm_sql("ebit")
+        financial_balance = "coalesce(c.total_assets>0 AND c.total_current_assets=0 AND c.total_current_liability=0,FALSE)"
+        expressions = {
+            "operating_revenue_grow_rate": "CASE WHEN c.operating_revenue IS NOT NULL AND p.operating_revenue IS NOT NULL THEN (c.operating_revenue-p.operating_revenue)/NULLIF(abs(p.operating_revenue),0)*100 ELSE c.operating_revenue_grow_rate END",
+            "net_profit_grow_rate": "CASE WHEN c.net_profit IS NOT NULL AND p.net_profit IS NOT NULL THEN (c.net_profit-p.net_profit)/NULLIF(abs(p.net_profit),0)*100 ELSE c.net_profit_grow_rate END",
+            "basic_eps_yoy": "CASE WHEN c.basic_eps IS NOT NULL AND p.basic_eps IS NOT NULL THEN (c.basic_eps-p.basic_eps)/NULLIF(abs(p.basic_eps),0)*100 ELSE c.basic_eps_yoy END",
+            "np_parent_company_yoy": "CASE WHEN c.np_parent_company_owners IS NOT NULL AND p.np_parent_company_owners IS NOT NULL THEN (c.np_parent_company_owners-p.np_parent_company_owners)/NULLIF(abs(p.np_parent_company_owners),0)*100 ELSE c.np_parent_company_yoy END",
+            "total_asset_grow_rate": "CASE WHEN c.total_assets IS NOT NULL AND p.total_assets IS NOT NULL THEN (c.total_assets-p.total_assets)/NULLIF(abs(p.total_assets),0)*100 ELSE c.total_asset_grow_rate END",
+            "roe": "CASE WHEN c.np_parent_company_owners IS NOT NULL AND coalesce(c.se_without_mi,c.total_shareholder_equity-c.minority_interests) IS NOT NULL THEN c.np_parent_company_owners/NULLIF(coalesce(c.se_without_mi,c.total_shareholder_equity-c.minority_interests),0)*100 ELSE c.roe END",
+            "roa": "CASE WHEN c.net_profit IS NOT NULL AND c.total_assets IS NOT NULL THEN c.net_profit/NULLIF((c.total_assets+a.total_assets)/2,0)*100 WHEN c.roa_derived IS DISTINCT FROM TRUE THEN c.roa END",
+            "total_asset_turnover_rate": "CASE WHEN c.total_operating_revenue IS NOT NULL AND c.total_assets IS NOT NULL AND a.total_assets IS NOT NULL THEN c.total_operating_revenue/NULLIF((c.total_assets+a.total_assets)/2,0) ELSE c.total_asset_turnover_rate END",
+            "current_assets_turnover_rate": f"CASE WHEN NOT ({financial_balance}) THEN CASE WHEN c.total_operating_revenue IS NOT NULL AND c.total_current_assets IS NOT NULL AND a.total_current_assets IS NOT NULL THEN c.total_operating_revenue/NULLIF((c.total_current_assets+a.total_current_assets)/2,0) ELSE c.current_assets_turnover_rate END END",
+            "inventory_turnover_rate": f"CASE WHEN NOT ({financial_balance}) THEN CASE WHEN c.operating_cost IS NOT NULL AND c.inventories IS NOT NULL AND a.inventories IS NOT NULL THEN c.operating_cost/NULLIF((c.inventories+a.inventories)/2,0) ELSE c.inventory_turnover_rate END END",
+            "roe_ttm": f"({parent_ttm})/NULLIF(coalesce(c.se_without_mi,c.total_shareholder_equity-c.minority_interests),0)*100",
+            "roa_ttm": f"({profit_ttm})/NULLIF(c.total_assets,0)*100",
+            "roa_ebit_ttm": f"CASE WHEN NOT ({financial_balance}) THEN ({ebit_ttm})/NULLIF(c.total_assets,0)*100 END",
+            "net_profit_ratio": "CASE WHEN c.net_profit IS NOT NULL AND c.operating_revenue IS NOT NULL THEN c.net_profit/NULLIF(c.operating_revenue,0)*100 ELSE c.net_profit_ratio END",
+            "net_profit_ratio_ttm": f"({profit_ttm})/NULLIF(({revenue_ttm}),0)*100",
+            "gross_income_ratio_ttm": f"CASE WHEN NOT ({financial_balance}) THEN (({revenue_ttm})-({cost_ttm}))/NULLIF(({revenue_ttm}),0)*100 END",
+            "gross_income_ratio": f"CASE WHEN NOT ({financial_balance}) THEN CASE WHEN c.operating_revenue IS NOT NULL AND c.operating_cost IS NOT NULL THEN (c.operating_revenue-c.operating_cost)/NULLIF(c.operating_revenue,0)*100 ELSE c.gross_income_ratio END END",
+            "current_ratio": f"CASE WHEN NOT ({financial_balance}) THEN CASE WHEN c.total_current_assets IS NOT NULL AND c.total_current_liability IS NOT NULL THEN c.total_current_assets/NULLIF(c.total_current_liability,0) ELSE c.current_ratio END END",
+            "quick_ratio": f"CASE WHEN NOT ({financial_balance}) THEN CASE WHEN c.total_current_assets IS NOT NULL AND c.total_current_liability IS NOT NULL AND c.inventories IS NOT NULL THEN (c.total_current_assets-c.inventories)/NULLIF(c.total_current_liability,0) ELSE c.quick_ratio END END",
+        }
+        for field in ("roe_ttm", "roa_ttm"):
+            expressions[field] = (
+                f"CASE WHEN c.{field}_derived=FALSE AND isfinite(c.{field}) THEN c.{field} ELSE {expressions[field]} END"
+            )
+        projection = ",\n".join(
+            f"({expr}) AS {field}" for field, expr in expressions.items()
         )
+        self.conn.execute(
+            f"""CREATE OR REPLACE TEMP TABLE _cn_indicators AS
+            SELECT c.symbol,c.date,{projection}
+            FROM fundamentals c
+            LEFT JOIN fundamentals p ON p.symbol=c.symbol AND p.date=c.date-INTERVAL '1 year'
+            LEFT JOIN fundamentals a ON a.symbol=c.symbol AND a.date=make_date(year(c.date)-1,12,31)
+            WHERE NOT ends_with(c.symbol,'.US') {symbol_filter}"""
+        )
+        try:
+            fields = list(expressions)
+            # Reject non-finite arithmetic results, including corrupt source values.
+            for field in fields:
+                self.conn.execute(
+                    f"UPDATE _cn_indicators SET {field}=NULL WHERE NOT isfinite({field})"
+                )
+            changed = " OR ".join(
+                f"f.{field} IS DISTINCT FROM d.{field}" for field in fields
+            )
+            rows = self.conn.execute(
+                f"""SELECT d.symbol,d.date FROM _cn_indicators d
+                JOIN fundamentals f USING(symbol,date) WHERE {changed}"""
+            ).fetchdf()
+            assignments = ",".join(f"{field}=d.{field}" for field in fields)
+            self.conn.execute(
+                f"""UPDATE fundamentals f SET {assignments},
+                roa_derived=CASE WHEN f.net_profit IS NOT NULL AND f.total_assets IS NOT NULL THEN TRUE ELSE f.roa_derived END,
+                roe_ttm_derived=CASE WHEN f.roe_ttm_derived=FALSE AND isfinite(f.roe_ttm) THEN FALSE ELSE TRUE END,
+                roa_ttm_derived=CASE WHEN f.roa_ttm_derived=FALSE AND isfinite(f.roa_ttm) THEN FALSE ELSE TRUE END
+                FROM _cn_indicators d WHERE f.symbol=d.symbol AND f.date=d.date"""
+            )
+            self._record_symbol_changes("fundamentals", rows)
+        finally:
+            self.conn.execute("DROP TABLE _cn_indicators")
 
     # ========================================
     # Export to Parquet
@@ -1781,6 +1790,7 @@ class DuckDBWriter:
             # Compute derived fields before export
             export_fundamentals = include_fundamentals() and market not in REGIONAL_MARKETS
             if market == "cn" and export_fundamentals:
+                self._check_cn_fundamental_periods()
                 self.compute_derived_fundamentals()
 
             for subdir in ["stocks", "exrights", "fundamentals", "valuation", "metadata"]:
@@ -1887,6 +1897,8 @@ class DuckDBWriter:
             self._check_us_export_history(base_version, base_history_id)
 
         export_fundamentals = include_fundamentals() and market not in REGIONAL_MARKETS
+        if market == "cn" and export_fundamentals:
+            self._check_cn_fundamental_periods()
         if export_fundamentals:
             self._restore_legacy_roa("")
 

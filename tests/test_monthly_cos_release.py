@@ -1,4 +1,4 @@
-"""Customer COS daily publishing must preserve the monthly baseline rule."""
+"""Customer COS publishing produces a full baseline every verified day."""
 
 import os
 from pathlib import Path
@@ -89,11 +89,11 @@ def test_latest_release_uses_delta_target_and_ignores_floor(tmp_path):
 
 
 @pytest.mark.parametrize("baseline, target, expected", [
-    ("2026-07-01", "2026-07-10", "1"),
+    ("2026-07-01", "2026-07-10", "0"),
     ("2026-06-01", "2026-07-02", "0"),
     (None, "2026-07-10", "0"),
 ])
-def test_first_verified_session_of_month_publishes_baseline(tmp_path, baseline, target, expected):
+def test_every_verified_session_publishes_baseline(tmp_path, baseline, target, expected):
     if baseline:
         (tmp_path / f"data-cn-{baseline}.tar.gz").touch()
     source = (ROOT / "scripts/run_daily.sh").read_text(encoding="utf-8")

@@ -307,22 +307,7 @@ fi
 
 # 5. Run release pipeline (export + package + publish)
 DELTA_ONLY=0
-if [[ "$PUBLISH_TARGETS" == "cos" ]]; then
-  BASELINE_VERSION=""
-  shopt -s nullglob
-  for baseline in "${LOCAL_RELEASE_DIR:-$SIMTRADE_DATA_DIR/data/releases}"/data-"$MARKET"-????-??-??.tar.gz; do
-    baseline_version="${baseline##*/data-$MARKET-}"
-    baseline_version="${baseline_version%.tar.gz}"
-    if [[ "$baseline_version" > "$BASELINE_VERSION" ]]; then BASELINE_VERSION="$baseline_version"; fi
-  done
-  shopt -u nullglob
-  if [[ "${BASELINE_VERSION:0:7}" == "${NEW_VERSION:0:7}" ]]; then
-    DELTA_ONLY=1
-    log "Monthly baseline already published: $BASELINE_VERSION; publishing delta only"
-  else
-    log "Publishing the first verified baseline of ${NEW_VERSION:0:7}"
-  fi
-fi
+log "Publishing a full baseline for verified session $NEW_VERSION"
 log "--- Running release_data.sh ---"
 RELEASE_ARGS="--market $MARKET --publish-targets $PUBLISH_TARGETS"
 if [[ "$DELTA_ONLY" == "1" ]]; then RELEASE_ARGS="$RELEASE_ARGS --delta-only"; fi

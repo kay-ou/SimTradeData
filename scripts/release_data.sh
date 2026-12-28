@@ -30,7 +30,7 @@ COS_REGION="${COS_REGION:-}"
 COS_KEY_PREFIX="${COS_KEY_PREFIX:-}"
 LOCAL_RELEASE_DIR="${LOCAL_RELEASE_DIR:-$PROJECT_ROOT/data/releases}"
 MAX_BASELINES="${MAX_BASELINES:-3}"  # releases.json 每个市场保留的 baseline 数，控制全量包存储
-MAX_DELTAS="${MAX_DELTAS:-60}"       # releases.json 每个市场保留的 delta 数（约 60 个交易日）
+MAX_DELTAS="${MAX_DELTAS:-0}"        # 0 keeps the complete incremental chain
 COS_RETENTION_ARGS=(--max-baselines "$MAX_BASELINES" --max-deltas "$MAX_DELTAS")
 GITHUB_RELEASE_KEEP="${GITHUB_RELEASE_KEEP:-3}"  # GitHub 只保留近 N 个全量 data release，控制仓库空间
 
@@ -147,6 +147,18 @@ prune_github_releases() {
 }
 
 # ── Publish single market ───────────────────────────────────────────
+prune_cos_archives() {
+  # Prune COS data archives that are no longer referenced by releases.json.
+  # Cleanup is required for the three-day baseline retention policy.
+  echo ""
+  echo "=== Pruning orphaned COS data archives ==="
+  local prune_args=(--prune-orphans --prune-max-age-hours 72 --bucket "$COS_BUCKET" --region "$COS_REGION")
+  if [[ -n "$COS_KEY_PREFIX" ]]; then
+    prune_args+=(--key-prefix "$COS_KEY_PREFIX")
+  fi
+  run_cos_upload "${prune_args[@]}"
+}
+
 release_cos_delta() {
   local market="$1" base_version="$2"
   if [[ -z "$base_version" ]]; then
@@ -184,6 +196,7 @@ raise SystemExit(0 if m["from_version"] == sys.argv[3] and m["to_version"] == re
   run_cos_upload --index-only --file "$archive" --data-manifest "$manifest" \
     --bucket "$COS_BUCKET" --region "$COS_REGION" --key-prefix "$COS_KEY_PREFIX" \
     "${COS_RETENTION_ARGS[@]}" || return 1
+  prune_cos_archives || return 1
   mkdir -p "$LOCAL_RELEASE_DIR"
   cp "$archive" "$LOCAL_RELEASE_DIR/$archive_name" || return 1
   rm -rf "$archive_dir"
@@ -382,6 +395,12 @@ print(f"{digest.hexdigest()}  {sys.argv[2]}")' "$archive" "$archive_name" > "$ch
     fi
   fi
 
+  if [[ "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
+    if $cos_ok && $github_ok; then
+      prune_cos_archives || cos_ok=false
+    fi
+  fi
+
   # 3a. Local artifact / authorized index mirror
   if [[ "$PUBLISH_TARGETS" == "local" || "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
     if ! $cos_ok || ! $github_ok; then
@@ -442,16 +461,4 @@ if [ "$MARKET" = "all" ]; then
   release_market "de"
 else
   release_market "$MARKET"
-fi
-
-# Prune COS data archives that are no longer referenced by releases.json.
-# Best-effort: a failed prune must not fail an otherwise successful publish.
-if [[ "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
-  echo ""
-  echo "=== Pruning orphaned COS data archives ==="
-  prune_args=(--prune-orphans --bucket "$COS_BUCKET" --region "$COS_REGION")
-  if [[ -n "$COS_KEY_PREFIX" ]]; then
-    prune_args+=(--key-prefix "$COS_KEY_PREFIX")
-  fi
-  run_cos_upload "${prune_args[@]}" || echo "  WARNING: COS prune failed"
 fi

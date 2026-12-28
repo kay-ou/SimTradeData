@@ -557,12 +557,62 @@ def test_upload_phase_flags_separate_archive_and_index_updates(
     assert indexes == expected_indexes
 
 
+def test_baseline_age_retention_preserves_latest_and_unlimited_deltas(monkeypatch):
+    cos_upload = _load_cos_upload()
+    now = cos_upload.dt.datetime(2026, 7, 10, 12, tzinfo=cos_upload.dt.timezone.utc)
+
+    class FixedDatetime(cos_upload.dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(cos_upload.dt, "datetime", FixedDatetime)
+    releases = [
+        {
+            "tag_name": f"data-cn-2026-07-{day:02}",
+            "release_type": "baseline",
+            "market": "CN",
+            "target_version": f"2026-07-{day:02}",
+            "published_at": (now - cos_upload.dt.timedelta(hours=hours)).isoformat(),
+        }
+        for day, hours in [(9, 24), (8, 72), (7, 73)]
+    ]
+    releases.append({
+        "tag_name": "data-us-2026-06-01", "release_type": "baseline",
+        "market": "US", "target_version": "2026-06-01",
+    })
+    deltas = [
+        {"tag_name": f"delta-{index}", "release_type": "delta", "market": "CN"}
+        for index in range(100)
+    ]
+    releases.extend(deltas)
+    captured = []
+    monkeypatch.setattr(cos_upload, "_fetch_releases_json", lambda *a, **k: releases)
+    monkeypatch.setattr(
+        cos_upload, "_put_releases_json",
+        lambda bucket, region, rows, *args: captured.extend(rows) or True,
+    )
+    entry = {
+        "tag_name": "data-cn-2026-07-10", "release_type": "baseline",
+        "market": "CN", "target_version": "2026-07-10",
+        "published_at": now.isoformat(),
+    }
+    assert cos_upload._update_releases_index(
+        "bucket", "region", "sid", "skey", entry["tag_name"], entry, 3, 0,
+    )
+    assert [row["tag_name"] for row in captured if row["release_type"] == "baseline"] == [
+        "data-cn-2026-07-10", "data-cn-2026-07-09",
+        "data-cn-2026-07-08", "data-us-2026-06-01",
+    ]
+    assert [row for row in captured if row["release_type"] == "delta"] == deltas
+
+
 def test_release_data_limits_cos_retention_by_release_type():
     release_script = Path(__file__).resolve().parents[1] / "scripts" / "release_data.sh"
     source = release_script.read_text(encoding="utf-8")
 
     assert 'MAX_BASELINES="${MAX_BASELINES:-3}"' in source
-    assert 'MAX_DELTAS="${MAX_DELTAS:-60}"' in source
+    assert 'MAX_DELTAS="${MAX_DELTAS:-0}"' in source
     assert (
         'COS_RETENTION_ARGS=(--max-baselines "$MAX_BASELINES" --max-deltas "$MAX_DELTAS")'
         in source
@@ -1058,10 +1108,13 @@ def test_release_script_delta_index_failure_keeps_baseline_published_but_fails(
     assert not archive_dir.exists()
 
 
-def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch):
+@pytest.mark.parametrize("market", ["cn", "us", "hk", "tw", "de"])
+@pytest.mark.parametrize("max_age_hours", [24, 72])
+@pytest.mark.parametrize("delete_error", [False, True])
+def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch, max_age_hours, delete_error, market):
     cos_upload = _load_cos_upload()
     now = cos_upload.dt.datetime.now(cos_upload.dt.timezone.utc)
-    old_ts = (now - cos_upload.dt.timedelta(hours=48)).strftime(
+    old_ts = (now - cos_upload.dt.timedelta(hours=96)).strftime(
         "%Y-%m-%dT%H:%M:%S.000Z"
     )
     recent_ts = (now - cos_upload.dt.timedelta(hours=1)).strftime(
@@ -1072,7 +1125,7 @@ def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch):
         {
             "release_type": "baseline",
             "target_version": "2026-09-11",
-            "assets": [{"name": "data-cn-2026-09-11.tar.gz"}],
+            "assets": [{"name": f"data-{market}-2026-09-11.tar.gz"}],
         }
     ]
     monkeypatch.setattr(cos_upload, "_fetch_releases_json", lambda *a, **k: releases)
@@ -1088,33 +1141,33 @@ def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch):
                 "IsTruncated": "false",
                 "Contents": [
                     {
-                        "Key": "data-cn-2026-09-11.tar.gz",
+                        "Key": f"data-{market}-2026-09-11.tar.gz",
                         "Size": "1000",
                         "LastModified": old_ts,
                     },
                     {
-                        "Key": "data-cn-2026-06-26.tar.gz",
+                        "Key": f"data-{market}-2026-06-26.tar.gz",
                         "Size": "1000",
                         "LastModified": old_ts,
                     },
                     {
-                        "Key": "data-cn-2026-06-25-to-2026-06-26-delta.tar.gz",
+                        "Key": f"data-{market}-2026-06-25-to-2026-06-26-delta.tar.gz",
                         "Size": "10",
                         "LastModified": old_ts,
                     },
                     {
-                        "Key": "data-cn-2026-09-02-floor-20050509.tar.gz",
+                        "Key": f"data-{market}-2026-09-02-floor-20050509.tar.gz",
                         "Size": "1000",
                         "LastModified": old_ts,
                     },
                     {
-                        "Key": "data-cn-2026-09-12.tar.gz",
+                        "Key": f"data-{market}-2026-09-12.tar.gz",
                         "Size": "1000",
                         "LastModified": recent_ts,
                     },
                     {"Key": "releases.json", "Size": "1", "LastModified": old_ts},
                     {
-                        "Key": "zhengguan/latest/windows.exe",
+                        "Key": "installer/latest/windows.exe",
                         "Size": "1000",
                         "LastModified": old_ts,
                     },
@@ -1128,7 +1181,7 @@ def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch):
 
         def delete_objects(self, **kwargs):
             deletes.append(kwargs)
-            return {}
+            return {"Error": [{"Code": "AccessDenied"}]} if delete_error else {}
 
     fake_module = types.SimpleNamespace(
         CosConfig=lambda **kwargs: kwargs,
@@ -1136,14 +1189,18 @@ def test_prune_orphans_deletes_only_unreferenced_old_archives(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "qcloud_cos", fake_module)
 
-    cos_upload._prune_orphans("bucket", "region", "sid", "skey", "", 24)
+    if delete_error:
+        with pytest.raises(RuntimeError, match="failed to delete"):
+            cos_upload._prune_orphans("bucket", "region", "sid", "skey", "", max_age_hours)
+    else:
+        cos_upload._prune_orphans("bucket", "region", "sid", "skey", "", max_age_hours)
 
     deleted_keys = [
         obj["Key"] for batch in deletes for obj in batch["Delete"]["Object"]
     ]
     assert deleted_keys == [
-        "data-cn-2026-06-26.tar.gz",
-        "data-cn-2026-09-02-floor-20050509.tar.gz",
+        f"data-{market}-2026-06-26.tar.gz",
+        f"data-{market}-2026-09-02-floor-20050509.tar.gz",
     ]
 
 
@@ -1157,14 +1214,17 @@ def test_release_script_prunes_orphans_after_publish(tmp_path):
     assert not archive_dir.exists()
 
 
-def test_release_script_prune_failure_does_not_fail_publish(tmp_path):
+@pytest.mark.parametrize("delta_only", [False, True])
+def test_release_script_prune_failure_fails_retention_gate(tmp_path, delta_only):
     result, _, _, archive_dir = _run_release_script(
         tmp_path,
         base_version="2026-07-09",
         delta_mode="success",
         prune_mode="fail",
+        delta_only=delta_only,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "WARNING: COS prune failed" in result.stdout
+    assert result.returncode != 0
     assert not archive_dir.exists()
+    assert not (tmp_path / "local/data-cn-2026-07-10.tar.gz").exists()
+    assert not (tmp_path / "local/data-cn-2026-07-09-to-2026-07-10-delta.tar.gz").exists()

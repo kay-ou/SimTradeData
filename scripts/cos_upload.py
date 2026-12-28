@@ -316,6 +316,7 @@ def _build_release_entry(
 
     return {
         **release_metadata,
+        "published_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "tag_name": tag,
         "name": f"SimTradeData {market} {version}",
         "body": "\n".join(body_lines),
@@ -346,9 +347,9 @@ def _update_releases_index(
 
     Baseline and delta entries are trimmed independently for each market: full
     baselines are large, while deltas are small and form the incremental chain
-    that lets clients upgrade from older versions. Keeping a long delta window
-    without keeping every baseline avoids both a short chain and unbounded
-    storage.
+    that lets clients upgrade from older versions. Zero means unlimited.
+    Baselines expire after 72 hours, except the latest per market, which remains
+    available across holidays or a failed publication.
 
     Returns True on success.
     """
@@ -366,6 +367,15 @@ def _update_releases_index(
     # Prepend new entry
     releases.insert(0, entry)
 
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)
+    latest_baselines = {}
+    for release in releases:
+        if release.get("release_type") == "baseline":
+            market = str(release.get("market") or "").lower()
+            latest = latest_baselines.get(market)
+            if latest is None or str(release.get("target_version", "")) > str(latest.get("target_version", "")):
+                latest_baselines[market] = release
+
     limits = {"baseline": max_baselines, "delta": max_deltas}
     used: dict[tuple[str, str], int] = {}
     kept = []
@@ -373,8 +383,16 @@ def _update_releases_index(
         release_type = release.get("release_type")
         if release_type in limits:
             market = str(release.get("market") or "").lower()
+            if release_type == "baseline" and release is not latest_baselines[market]:
+                timestamp = release.get("published_at") or release.get("target_version")
+                if timestamp:
+                    published = _parse_cos_timestamp(timestamp)
+                    if published.tzinfo is None:
+                        published = published.replace(tzinfo=dt.timezone.utc)
+                    if published < cutoff:
+                        continue
             key = (market, release_type)
-            if used.get(key, 0) >= limits[release_type]:
+            if limits[release_type] > 0 and used.get(key, 0) >= limits[release_type]:
                 continue
             used[key] = used.get(key, 0) + 1
         kept.append(release)
@@ -385,7 +403,7 @@ def _update_releases_index(
     return _put_releases_json(bucket, region, releases, secret_id, secret_key)
 
 
-_DATA_ARCHIVE_RE = re.compile(r"^data-(cn|us)-.*\.tar\.gz$")
+_DATA_ARCHIVE_RE = re.compile(r"^data-(cn|us|hk|tw|de)-.*\.tar\.gz$")
 
 
 def _parse_cos_timestamp(value: str) -> dt.datetime:
@@ -471,13 +489,15 @@ def _prune_orphans(
     keys = [key for key, _ in orphans]
     freed = sum(size for _, size in orphans)
     for start in range(0, len(keys), 1000):
-        client.delete_objects(
+        response = client.delete_objects(
             Bucket=bucket,
             Delete={
                 "Object": [{"Key": key} for key in keys[start : start + 1000]],
                 "Quiet": "true",
             },
         )
+        if response.get("Error"):
+            raise RuntimeError(f"COS failed to delete archived baselines: {response['Error']}")
     print(f"  Pruned {len(keys)} orphaned data archives ({freed / 1e6:.1f} MB)")
     for key, size in orphans:
         print(f"    - {key} ({size / 1e6:.1f} MB)")
@@ -534,14 +554,16 @@ def main():
         ),
     )
     parser.add_argument(
-        "--max-deltas", type=int, default=60,
+        "--max-deltas", type=int, default=0,
         help=(
             "Keep at most this many delta releases in releases.json "
-            "(default: 60). Deltas are small and form the incremental chain; "
+            "(default: 0, unlimited). Deltas are small and form the incremental chain; "
             "too short a window forces older clients back to a full download."
         ),
     )
     args = parser.parse_args()
+    if args.max_baselines < 1 or args.max_deltas < 0 or args.prune_max_age_hours < 0:
+        parser.error("retention limits must be nonnegative, with at least one baseline")
 
     secret_id = os.environ.get("COS_SECRET_ID")
     secret_key = os.environ.get("COS_SECRET_KEY")

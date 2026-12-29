@@ -212,7 +212,7 @@ def run_calendar_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
 
 
 def run_lifecycle_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
-    """Confirm retirement dates missing from Redis status snapshots."""
+    """Confirm retirement dates missing from recent local status records."""
     import json
     from datetime import date, timedelta
     import pandas as pd
@@ -227,7 +227,7 @@ def run_lifecycle_sync(db_path: str = DEFAULT_DB_PATH) -> bool:
         cutoff = (date.fromisoformat(target) - timedelta(days=14)).strftime("%Y%m%d")
         rows = writer.conn.execute("SELECT symbols FROM stock_status WHERE status_type='DELISTING' AND date>=?", [cutoff]).fetchall()
         symbols = {symbol for row in rows for symbol in json.loads(row[0])}
-        # Renamed/retired codes may never appear in Redis DELISTING snapshots.
+        # Renamed/retired codes may never appear in local DELISTING records.
         # Old or missing bars only select candidates; BaoStock must confirm exit.
         rows = writer.conn.execute("""
             SELECT m.symbol FROM stock_metadata m

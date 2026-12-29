@@ -37,16 +37,8 @@ sudo systemctl enable --now simtradedata-daily-cn.timer
 ```
 
 Keep host data scope in `/etc/simtradedata.env` when updating these templates;
-do not recopy the example over an existing environment file. For an external
-valuation/metadata source, set `SIMTRADE_DATA_DOWNLOAD_SOURCE=tdx` and
-`SIMTRADE_DATA_INCLUDE_FUNDAMENTALS=0` in that same file. COS daily publishing
-publishes a full baseline and the available incremental update on every verified
-data day. COS baselines expire after 72 hours; the latest baseline per market
-remains available across holidays or failed publications. Incremental archives
-and their index entries are retained indefinitely by default (`MAX_DELTAS=0`).
-Expired unreferenced baselines are removed after successful publication; cleanup
-failure fails the job so operators can retry. Existing host overrides of
-`MAX_DELTAS` must be removed or set to zero to retain the complete chain.
+do not recopy the example over an existing environment file. Daily publication
+supports local packages, GitHub Releases, or both (`PUBLISH_TARGETS=all`).
 
 Weekly repair and monthly reconcile templates are intentionally not enabled by
 default. Enable them only after runtime and data-source pressure are acceptable:

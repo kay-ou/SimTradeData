@@ -208,7 +208,7 @@ uv run python scripts/export_parquet.py --delta --base-version 2026-06-20 --targ
 
 美股历史范围发生变化时，旧基线不能直接合并增量，需重新安装完整包。同日修复后的完整包通过 `manifest.json` 的 `history_id` 区分；生成下一增量时传入 `--market us --base-history-id <已安装包的history_id>`。每个增量也提供新的 `history_id`，供后续增量使用。只有日期版本的旧调用在范围存在歧义时会安全拒绝。
 
-GitHub Releases提供完整基线；COS提供基线和带索引的增量链。发布、生产调度与失败恢复见[运维说明](OPERATIONS.md)。字段和目录结构见[Parquet格式](PTRADE_PARQUET_FORMAT.md)。
+GitHub Releases和本地发布提供完整基线。发布、生产调度与失败恢复见[运维说明](OPERATIONS.md)。字段和目录结构见[Parquet格式](PTRADE_PARQUET_FORMAT.md)。
 
 SEC 批量修复可通过 `scripts/repair_us_valuation.py --security-directory <nasdaqtraded.txt>` 使用 Nasdaq 官方证券目录快照核实普通股报价单位。目录文件和摘要保存在修复审计目录中。ADS、ADR 或没有明确普通股名称的报价不计算股数相关估值；可验证的发行人财务比率仍保留。当前证券名称不能证明全部历史单位转换，报告会保留这一限制。
 

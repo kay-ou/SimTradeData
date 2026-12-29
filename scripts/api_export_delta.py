@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Export table-level delta package for customer data sync."""
+"""Export table-level delta package for local data sync."""
 
 import argparse
 import datetime as dt

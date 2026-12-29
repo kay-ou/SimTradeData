@@ -17,7 +17,7 @@ release path.
 
 | Task | Frequency | Publishes | Purpose |
 |---|---:|---:|---|
-| `daily_cn_data` | Trading days 22:30 | Yes | Market, valuation, and status refresh; pre/post integrity; local or COS release |
+| `daily_cn_data` | Trading days 22:30 | Yes | Market, valuation, and status refresh; pre/post integrity; local or GitHub release |
 | `weekly_cn_quality_repair` | Manual first, then Saturday 02:00 after validation | No | Historical quality repair for `bonus_ps`, exrights, and fundamentals |
 | `monthly_cn_reconcile` | First Sunday monthly | No | Read-only quality report for long-term drift |
 | `manual_cn_recovery` | Manual | As needed | Gap fill, rollback, or baseline rebuild |
@@ -41,13 +41,7 @@ DOWNLOAD_ATTEMPTS=3
 INTEGRITY_STRICT=1
 ```
 
-For COS publishing, use `PUBLISH_TARGETS=cos` and provide the bucket, region,
-key prefix, and credentials.
-The existing `/etc/simtradedata.env` also owns download and export scope.
-Hosts whose external pipeline supplies valuation, exrights and metadata set
-`SIMTRADE_DATA_DOWNLOAD_SOURCE=tdx` and `SIMTRADE_DATA_INCLUDE_FUNDAMENTALS=0`
-there. This skips quarterly downloads, export and derived ROA while retaining
-the external daily valuation fields. Preserve host configuration on upgrades.
+Keep download and export scope in `/etc/simtradedata.env` and preserve host configuration on upgrades.
 
 `INTEGRITY_STRICT` must be `1`; disabling validation is rejected before work
 starts. Update errors may preserve useful local records, but unresolved errors
@@ -56,40 +50,10 @@ saved under `data/validation_runs/` with requested and effective scopes and
 unresolved units. Cached financial reparse validates local evidence only;
 it does not confirm upstream freshness or complete provider history.
 
-GitHub Releases and COS use the same exported Parquet snapshot but have different
-distribution roles:
-
-- GitHub publishes full baseline archives only.
-- Direct COS release commands publish the baseline and, when the existing COS version can be advanced,
-  a delta archive indexed by `releases.json`.
-
-The scheduled `PUBLISH_TARGETS=cos` daily job instead follows the monthly
-baseline rule: the first verified new trading session of each month publishes
-a baseline; later sessions publish deltas only. A failed upload does not record
-a local success. Delta-only publication uploads the archive before indexing it,
-requires an existing COS release and an exact verified range, and fails on busy,
-fallback or invalid manifests without publishing a baseline. The last good
-release remains available. Manual `release_data.sh` without `--delta-only`
-remains the explicit initial-install or recovery baseline path.
-Delta-only jobs refresh the existing server metadata snapshot (including the
-benchmark) through `export_parquet.py --metadata-only`; they do not rebuild the
-per-symbol price snapshot or package a full baseline.
-
-The baseline COS release is deliberately fail-closed. Before any upload, the publisher
-must read and validate the existing index, reject malformed JSON or invalid
-dates, and stop if the remote version is newer than the local version. A valid
-delta is uploaded without indexing it first; the baseline archive and its index
-entry are then published; only after that succeeds is the delta entry added to
-`releases.json`. This ordering prevents clients from discovering a delta whose
-target baseline was not published successfully.
-
-Retention is per market and split by release type: `releases.json` keeps the
-most recent 3 baselines (`MAX_BASELINES`) and 60 deltas (`MAX_DELTAS`) for each
-market. Baselines only serve full-download fallback; incremental upgrade
-eligibility is determined by the delta window plus the client budget (20
-packages or 60% of the full archive size). Delta archives are never pruned from
-COS, so delta edges remain available for audit or manual recovery; only
-unreferenced baseline archives are removed.
+GitHub Releases publish full baseline archives. Local publishing writes the same
+validated package to `LOCAL_RELEASE_DIR`. `PUBLISH_TARGETS=all` publishes to
+GitHub and saves a local copy. Failed remote publication does not record a local
+success. Retention uses `GITHUB_RELEASE_KEEP` and `LOCAL_RELEASE_KEEP`.
 
 ## CI and Data-Source Monitoring
 
@@ -313,13 +277,6 @@ mutate data from this task.
   attempts fail, wait for the next schedule or run a bounded manual repair.
 - Bad published data: move manifest/latest pointer back to the previous version
   and keep logs for diagnosis.
-- COS index lookup or validation failure: do not upload or rewrite release
-  metadata. Fix the remote index or version mismatch first, then rerun the
-  bounded publish job.
-- Partial COS publish: an unindexed delta archive is safe to leave in object
-  storage; clients cannot discover it. Do not add its index entry until the
-  corresponding baseline publication has succeeded.
-
 ## 网页管理台维护
 
 日常操作见[网页指南](WEB_DATA_ADMIN.md)。以下是数据库恢复、性能复测和前端开发说明。
@@ -366,10 +323,7 @@ CI 已增加独立前端构建和浏览器测试作业。远端下载仍受数�
 
 ## 发布命令
 
-两个分发渠道都来自同一份 DuckDB/Parquet 快照，但发布内容不同：
-
-- **GitHub Releases** 只发布完整基线包。
-- **腾讯云 COS** 发布完整基线；当 COS 上一版本可以安全推进时，同时发布增量包，并通过 `releases.json` 索引供客户端发现。
+GitHub Releases 和本地输出使用同一份通过校验的 DuckDB/Parquet 完整基线包。
 
 ```bash
 # 发布 A股数据
@@ -380,8 +334,7 @@ bash scripts/release_data.sh --market us
 
 # 发布版本来自 data/export/<market>/manifest.json
 
-# 发布完整基线，并在可用时同时发布 COS 增量包
-COS_SECRET_ID=... COS_SECRET_KEY=... bash scripts/release_data.sh \
-  --market cn --publish-targets cos --cos-bucket BUCKET --cos-region REGION
+# 保存本地完整基线
+bash scripts/release_data.sh --market cn --publish-targets local
 ```
 

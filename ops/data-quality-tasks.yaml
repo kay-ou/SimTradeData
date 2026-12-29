@@ -36,7 +36,7 @@ tasks:
   - id: daily_cn_data
     name: CN daily data refresh
     level: daily
-    quality_goal: Publish only fresh verified CN data; COS daily jobs publish the first baseline each month and deltas thereafter.
+    quality_goal: Publish full baselines only after fresh CN data and mandatory acceptance checks pass.
     owner: SimTradeData
     schedule: Mon..Fri 22:30 Asia/Shanghai
     trigger: systemd timer
@@ -47,7 +47,7 @@ tasks:
     logs: $SIMTRADE_DATA_DIR/logs/daily
     may_contact_baostock: true
     may_publish: true
-    publish_targets_allowed: local, cos
+    publish_targets_allowed: local, github, all
     failure_policy: Do not publish; keep previous release; inspect latest logs/daily report.
 
   - id: weekly_cn_quality_repair
@@ -115,5 +115,5 @@ tasks:
     logs: $SIMTRADE_DATA_DIR/logs
     may_contact_baostock: true
     may_publish: true
-    publish_targets_allowed: local, cos
+    publish_targets_allowed: local, github, all
     failure_policy: Stop and preserve logs; no automatic second attempt.

@@ -7,12 +7,9 @@
 #
 # Environment variables:
 #   MARKET              Market to refresh: cn | us | hk | tw | de (default: cn)
-#   PUBLISH_TARGETS     local | github | cos | all (default: github)
+#   PUBLISH_TARGETS     local | github | all (GitHub + local) (default: github)
 #   SIMTRADE_DATA_DIR   Path to SimTradeData repo (default: ../SimTradeData)
 #   SIMTRADE_DATABASE_DIR Central database directory (default: repository data/)
-#   COS_BUCKET          COS bucket name (required for cos target)
-#   COS_REGION          COS region (required for cos target)
-#   COS_KEY_PREFIX      COS key prefix (default: "")
 #   LOCAL_RELEASE_DIR   Local artifact directory for local target (default: data/releases)
 #   ALERT_WEBHOOK_URL   Webhook URL for failure alerts (optional)
 #   LOCK_FILE           Path to lock file (default: /tmp/simtradedata_daily.lock)
@@ -37,9 +34,6 @@ PUBLISH_TARGETS="${PUBLISH_TARGETS:-github}"
 SIMTRADE_DATA_DIR="${SIMTRADE_DATA_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 PYTHON="${PYTHON:-$SIMTRADE_DATA_DIR/.venv/bin/python}"
 export PYTHON SIMTRADE_DATA_DIR
-COS_BUCKET="${COS_BUCKET:-}"
-COS_REGION="${COS_REGION:-}"
-COS_KEY_PREFIX="${COS_KEY_PREFIX:-}"
 ALERT_WEBHOOK_URL="${ALERT_WEBHOOK_URL:-}"
 LOCK_FILE="${LOCK_FILE:-/tmp/simtradedata_daily_${MARKET}.lock}"
 LOG_DIR="${LOG_DIR:-$SIMTRADE_DATA_DIR/logs/daily}"
@@ -87,6 +81,11 @@ if [[ -n "${SIMTRADE_DATABASE_DIR:-}" ]]; then
   DUCKDB_FILE="$SIMTRADE_DATABASE_DIR/${MARKET}.duckdb"
 fi
 
+if [[ "$PUBLISH_TARGETS" != "local" && "$PUBLISH_TARGETS" != "github" && "$PUBLISH_TARGETS" != "all" ]]; then
+  echo "ERROR: PUBLISH_TARGETS must be local, github, or all"
+  exit 1
+fi
+
 # ── Acquire single-instance lock ────────────────────────────────────
 exec 200>"$LOCK_FILE"
 if ! flock -n 200; then
@@ -122,7 +121,7 @@ cleanup() {
 }
 
 tracks_local_release_version() {
-  [[ "$PUBLISH_TARGETS" == "local" || "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]
+  [[ "$PUBLISH_TARGETS" == "local" || "$PUBLISH_TARGETS" == "all" ]]
 }
 
 run_download() {
@@ -306,17 +305,10 @@ if [[ "$PRE_RELEASE_INTEGRITY_OK" != "1" ]]; then
 fi
 
 # 5. Run release pipeline (export + package + publish)
-DELTA_ONLY=0
 log "Publishing a full baseline for verified session $NEW_VERSION"
 log "--- Running release_data.sh ---"
 RELEASE_ARGS="--market $MARKET --publish-targets $PUBLISH_TARGETS"
-if [[ "$DELTA_ONLY" == "1" ]]; then RELEASE_ARGS="$RELEASE_ARGS --delta-only"; fi
-if [[ "$PUBLISH_TARGETS" == "cos" || "$PUBLISH_TARGETS" == "all" ]]; then
-  if [[ -n "$COS_BUCKET" ]]; then RELEASE_ARGS="$RELEASE_ARGS --cos-bucket $COS_BUCKET"; fi
-  if [[ -n "$COS_REGION" ]]; then RELEASE_ARGS="$RELEASE_ARGS --cos-region $COS_REGION"; fi
-  if [[ -n "$COS_KEY_PREFIX" ]]; then RELEASE_ARGS="$RELEASE_ARGS --cos-key-prefix $COS_KEY_PREFIX"; fi
-fi
-if [[ "$PUBLISH_TARGETS" == "local" && -n "${LOCAL_RELEASE_DIR:-}" ]]; then
+if [[ "$PUBLISH_TARGETS" != "github" && -n "${LOCAL_RELEASE_DIR:-}" ]]; then
   RELEASE_ARGS="$RELEASE_ARGS --local-release-dir $LOCAL_RELEASE_DIR"
 fi
 
@@ -328,14 +320,7 @@ fi
 
 # 6. Freshness gate: verify exported manifest version matches DB
 MANIFEST_FILE="$SIMTRADE_DATA_DIR/data/export/$MARKET/manifest.json"
-if [[ "$DELTA_ONLY" == "1" ]]; then
-  if [[ "$(get_released_version "$MARKET")" != "$NEW_VERSION" ]]; then
-    alert "Freshness FAILED: published delta does not match db=$NEW_VERSION"
-    cleanup
-    exit 1
-  fi
-  log "Delta freshness verified: $NEW_VERSION"
-elif [[ -f "$MANIFEST_FILE" ]]; then
+if [[ -f "$MANIFEST_FILE" ]]; then
   MANIFEST_VERSION=$("$PYTHON" -c "import json; print(json.load(open('$MANIFEST_FILE')).get('version',''))")
   if [[ "$MANIFEST_VERSION" != "$NEW_VERSION" ]]; then
     alert "Freshness FAILED: manifest=${MANIFEST_VERSION}, db=${NEW_VERSION}"
@@ -352,10 +337,7 @@ fi
 if [[ "$INTEGRITY_STRICT" == "1" ]]; then
   INTEGRITY_REPORT="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_${MARKET}_post_release_integrity.json"
   log "--- Running post-release integrity gate ---"
-  INTEGRITY_EXPORT_ARGS=()
-  if [[ "$DELTA_ONLY" != "1" ]]; then
-    INTEGRITY_EXPORT_ARGS=(--export-dir "$SIMTRADE_DATA_DIR/data/export/$MARKET")
-  fi
+  INTEGRITY_EXPORT_ARGS=(--export-dir "$SIMTRADE_DATA_DIR/data/export/$MARKET")
   if ! "$PYTHON" scripts/check_integrity.py \
     --db-path "$DUCKDB_FILE" \
     --market "$MARKET" \

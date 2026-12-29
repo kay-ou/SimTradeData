@@ -3,7 +3,6 @@
 import argparse
 from datetime import date, datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import uuid
 
@@ -332,7 +331,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                             count = conn.execute(f'SELECT COUNT(*) FROM stocks s WHERE {where} AND s.symbol IN (SELECT unnest(?::VARCHAR[])) AND ({bad})', [*params,quality_symbols]).fetchone()[0]
                             if count:
                                 failures.append({'unit': 'daily_quality', 'detail': f'{count} 条行情字段异常'})
-                        if scope.get('mode') == 'repair' or scope.get('coverage') == 'stored':
+                        if scope.get('mode') == 'repair':
                             check(scope, failures)
                             continue
                         source = scope.get('source_path')
@@ -437,11 +436,7 @@ def main():
                 if scope['dataset'] in {'daily', 'valuation'}:
                     scope['symbols'] = symbols
     elif args.market == 'cn':
-        daily = {'dataset':'daily', 'start_date':'2015-01-01'}
-        if (os.environ.get('SIMTRADE_DATA_DOWNLOAD_SOURCE') == 'tdx'
-                and os.environ.get('SIMTRADE_DATA_INCLUDE_FUNDAMENTALS') == '0'):
-            daily['coverage'] = 'stored'
-        scopes.append(daily)
+        scopes.append({'dataset':'daily', 'start_date':'2015-01-01'})
         if (args.data_dir / 'etf_research/manifest.json').exists():
             scopes.append({'dataset':'etf_research', 'start_date':'2013-01-01'})
     try:

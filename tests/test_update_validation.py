@@ -44,31 +44,6 @@ def test_current_max_date_cannot_hide_one_security_historical_gap(tmp_path):
         validation.require_updates(tmp_path, [scope()])
 
 
-def test_stored_snapshot_accepts_calendar_gaps_but_rejects_invalid_quotes(tmp_path):
-    database(tmp_path, missing=('000001.SZ', '2026-12-02'))
-    assert validation.require_updates(tmp_path, [scope(coverage='stored')])['status'] == 'pass'
-    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
-        writer.conn.execute("UPDATE stocks SET close=0 WHERE symbol='000001.SZ'")
-    report = validation.validate_updates(tmp_path, [scope(coverage='stored')])
-    assert report['status'] == 'fail'
-    assert any(row['unit'] == 'daily_quality' for row in report['failed_units'])
-
-
-@pytest.mark.parametrize('source,fundamentals,stored', [('tdx', '0', True), ('tdx', '1', False), ('all', '0', False)])
-def test_full_publication_selects_host_snapshot_scope(tmp_path, monkeypatch, source, fundamentals, stored):
-    database(tmp_path, missing=('000001.SZ', '2026-12-02'))
-    monkeypatch.setenv('SIMTRADE_DATA_DOWNLOAD_SOURCE', source)
-    monkeypatch.setenv('SIMTRADE_DATA_INCLUDE_FUNDAMENTALS', fundamentals)
-    original = validation.require_updates
-    def require(root, scopes):
-        daily = next(item for item in scopes if item['dataset'] == 'daily')
-        return original(root, [scope(**{key: value for key, value in daily.items()
-                                      if key not in {'dataset', 'start_date'}})])
-    monkeypatch.setattr(validation, 'require_updates', require)
-    monkeypatch.setattr('sys.argv', ['validation', '--data-dir', str(tmp_path), '--market', 'cn'])
-    assert validation.main() == (0 if stored else 1)
-
-
 def test_partial_daily_scope_does_not_require_unrelated_stock_or_valuation(tmp_path):
     database(tmp_path, missing=('600000.SS','2026-12-02'))
     assert validation.require_updates(tmp_path, [scope(symbols=['000001.SZ'])])['status'] == 'pass'

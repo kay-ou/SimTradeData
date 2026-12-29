@@ -49,14 +49,6 @@ Hosts whose external pipeline supplies valuation, exrights and metadata set
 there. This skips quarterly downloads, export and derived ROA while retaining
 the external daily valuation fields. Preserve host configuration on upgrades.
 
-Code deployment must not copy local databases over the host's `data/` directory.
-With the TDX-only, fundamentals-disabled configuration above, full publication
-checks the quality of stored historical quotes rather than assuming every
-security traded on every historical calendar session. Latest-session integrity
-and export checks remain required. Incremental updates and explicit historical
-coverage checks still validate missing sessions; a snapshot quality check is
-not proof of complete historical coverage.
-
 `INTEGRITY_STRICT` must be `1`; disabling validation is rejected before work
 starts. Update errors may preserve useful local records, but unresolved errors
 still fail the job and prevent publication. Each update acceptance report is
@@ -71,10 +63,10 @@ distribution roles:
 - Direct COS release commands publish the baseline and, when the existing COS version can be advanced,
   a delta archive indexed by `releases.json`.
 
-The scheduled `PUBLISH_TARGETS=cos` daily job publishes a full baseline for
-every verified new data day, with an incremental update when available.
-A failed upload or required cleanup does not record a local success.
-Explicit delta-only publication uploads the archive before indexing it,
+The scheduled `PUBLISH_TARGETS=cos` daily job instead follows the monthly
+baseline rule: the first verified new trading session of each month publishes
+a baseline; later sessions publish deltas only. A failed upload does not record
+a local success. Delta-only publication uploads the archive before indexing it,
 requires an existing COS release and an exact verified range, and fails on busy,
 fallback or invalid manifests without publishing a baseline. The last good
 release remains available. Manual `release_data.sh` without `--delta-only`
@@ -91,10 +83,9 @@ entry are then published; only after that succeeds is the delta entry added to
 `releases.json`. This ordering prevents clients from discovering a delta whose
 target baseline was not published successfully.
 
-Retention is per market and split by release type: baselines expire after
-72 hours, except the latest per market, and at most 3 are indexed by default
-(`MAX_BASELINES`). Deltas are indexed without a count limit (`MAX_DELTAS=0`).
-Baselines serve initial downloads and full-download fallback; incremental upgrade
+Retention is per market and split by release type: `releases.json` keeps the
+most recent 3 baselines (`MAX_BASELINES`) and 60 deltas (`MAX_DELTAS`) for each
+market. Baselines only serve full-download fallback; incremental upgrade
 eligibility is determined by the delta window plus the client budget (20
 packages or 60% of the full archive size). Delta archives are never pruned from
 COS, so delta edges remain available for audit or manual recovery; only

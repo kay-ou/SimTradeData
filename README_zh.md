@@ -12,6 +12,10 @@
 
 为[SimTradeLab](https://github.com/kay-ou/SimTradeLab)和SimTradeDesk准备本地回测数据：支持A股及ETF、美股、德国、台湾和香港五个市场，多源下载到DuckDB，再导出为Parquet数据包。
 
+提供网页管理界面，可下载、补齐和导出回测数据。
+
+![SimTradeData 网页管理界面（首次启动）](docs/images/web-ui-zh.png)
+
 ## 用网页管理数据（推荐）
 
 需要Python 3.10+、[uv](https://docs.astral.sh/uv/getting-started/installation/)和Node.js 20+（含npm）。在项目根目录执行：

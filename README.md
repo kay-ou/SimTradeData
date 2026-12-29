@@ -12,6 +12,10 @@ English | [简体中文](README_zh.md) | [繁體中文（台灣）](README_zh-TW
 
 Prepare local backtesting data for [SimTradeLab](https://github.com/kay-ou/SimTradeLab) and SimTradeDesk across five markets: China stocks and ETFs, US, Germany, Taiwan and Hong Kong. Store data in DuckDB and export shared Parquet data packages.
 
+A web UI is included for downloading, updating and exporting backtesting data.
+
+![SimTradeData web UI on first launch](docs/images/web-ui-en.png)
+
 ## Start the web UI (recommended)
 
 Install Python 3.10+, [uv](https://docs.astral.sh/uv/getting-started/installation/) and Node.js 20+ with npm. From the project root:

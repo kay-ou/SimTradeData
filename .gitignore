@@ -79,6 +79,7 @@ AGENTS.md
 *.h5
 *.png
 !docs/sponsor/*.png
+!docs/images/web-ui-*.png
 /research/
 output/
 webadmin/frontend/node_modules

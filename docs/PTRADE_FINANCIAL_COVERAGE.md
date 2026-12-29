@@ -134,6 +134,9 @@ uv run python scripts/download_mootdx.py --db-path /path/to/cn.duckdb \
 缺失缓存、无效源数据或季度写入失败会返回非零退出码；季度失败时回滚该季度，
 不标记部分导入为完成。新下载默认请求全部公开映射字段，未提供字段保留已有值。
 
+`a_floats` 等 FINVALUE 字段的历史补齐同样使用上述重解析入口，无需单独的股本回填脚本。
+按缓存中的报告期设置起止日期；选定范围内缺少季度缓存时会明确返回失败。
+
 ### 源包版本和时间可见性
 
 每次读取或刷新财务缓存时，在 `mootdx_financial/history/<请求季度>/<SHA256>.zip`

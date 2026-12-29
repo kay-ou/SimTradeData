@@ -404,6 +404,7 @@ def test_financial_only_cli_reparses_cache_in_selected_database(monkeypatch, tmp
     raw = pd.DataFrame(np.zeros((1, 659)), index=["600519"])
     raw.iloc[0, 0] = 260930
     raw.iloc[0, 40] = 100
+    raw.iloc[0, 239] = 123456
     raw.iloc[0, 501] = 1.25
     monkeypatch.setattr(MootdxAffairFetcher, "parse_local", lambda *args: raw)
     monkeypatch.setattr(MootdxAffairFetcher, "list_available_reports", lambda *args: pytest.fail("Reparse must be offline"))
@@ -414,7 +415,7 @@ def test_financial_only_cli_reparses_cache_in_selected_database(monkeypatch, tmp
         "--start-date", "2026-07-01", "--end-date", "2026-09-30",
     ]) == 0
     with DuckDBWriter(str(database)) as writer:
-        assert writer.conn.execute("SELECT total_assets,diluted_eps FROM fundamentals").fetchone() == (100, 1.25)
+        assert writer.conn.execute("SELECT total_assets,diluted_eps,a_floats FROM fundamentals").fetchone() == (100, 1.25, 123456)
         assert writer.conn.execute("SELECT close FROM stocks").fetchone() == (10,)
     assert not (tmp_path / "cn.duckdb").exists()
 

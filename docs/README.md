@@ -28,7 +28,7 @@
 - [通达信扩展财务字段](reference/tdx_finvalue_extended.md)
 - [Mootdx接口参考](reference/mootdx_api/MOOTDX_API_Reference.md)
 - [BaoStock接口参考](reference/baostock_api/BaoStock_API_Reference.md)
-- [QStock接口参考](reference/qstock_api/QStock_API_Reference.md)
+- [历史接口研究与资料](archive/README.md)
 - [原始PTrade需求](archive/requirements/PTrade_API_Requirements_Final.md)
 - [systemd部署模板](../ops/systemd/README.md)
 

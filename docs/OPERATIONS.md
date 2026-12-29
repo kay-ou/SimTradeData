@@ -73,6 +73,11 @@ npm run ci:full -- --python 3.12
 ```
 
 Requires Node.js 20+ (with npm) and uv; no `npm install` is needed.
+Python checks and formatting use the Ruff version in `uv.lock`. The local
+pre-commit hooks run the same checks as CI and format only the supplied Python
+files; they do not scan and rewrite the whole repository. Install the hooks with
+`uv run pre-commit install`; format selected files manually with
+`uv run ruff format path/to/file.py`.
 By default both Python 3.10 and 3.12 run locked dependency installation,
 static checks, offline tests, and distribution builds. Live health checks then run
 once using the last selected Python version, with the same data-source, retained

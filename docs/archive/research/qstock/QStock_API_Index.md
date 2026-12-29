@@ -1,3 +1,5 @@
+> 历史研究资料：旧模块路径和字段推断不代表当前实现。现行使用方式见[命令行指南](../../../CLI_GUIDE.md)和[财务字段覆盖](../../../PTRADE_FINANCIAL_COVERAGE.md)。
+
 # QStock API 快速索引
 
 本文档是 QStock API 的快速查询索引。完整文档请参考：[QStock_API_Reference.md](./QStock_API_Reference.md)

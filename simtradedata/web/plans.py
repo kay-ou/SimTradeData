@@ -41,6 +41,8 @@ def validate_request(body):
     ):
         raise ValueError("证券代码与所选市场不匹配，最多 100 个")
     symbols = list(dict.fromkeys(symbols))
+    if market != 'cn' and not symbols:
+        raise ValueError('海外标的属于扩展数据，请明确指定证券代码后按需下载')
     if dataset == "fundamentals" and symbols:
         raise ValueError("季度财务包按全市场更新，不接受单证券筛选")
     if dataset == "calendar" and (symbols or mode not in {"auto", "incremental"}):
@@ -124,7 +126,7 @@ def build_plan(data_dir: Path, body):
         update_summary["not_applicable_records"] = item.get("not_applicable_records", 0)
     scope = "仅写入所选类别；保留其他数据和日期。"
     from simtradedata.web.daily_categories import is_exchange_etf
-    if dataset == "daily" and request["mode"] in {"auto", "incremental", "refresh"} and (not request["symbols"] or any(is_exchange_etf(symbol) for symbol in request["symbols"])):
+    if dataset == "daily" and request["mode"] in {"auto", "incremental", "refresh"} and any(is_exchange_etf(symbol) for symbol in request["symbols"]):
         scope = "行情按所选范围更新，同时刷新ETF净值、历史份额及标的/汇率补充资料；保留已有有效历史。"
     result = {"update_summary": update_summary, "request": request, "units": units, "unit_count": len(units), "existing_records": item["records"],
             "work_pending": not done, "status": "up_to_date" if done else "ready",

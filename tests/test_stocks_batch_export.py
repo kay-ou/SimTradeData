@@ -148,7 +148,7 @@ def _seed(conn):
     """)
 
 
-def test_zero_volume_etf_quotes_survive_full_and_delta_exports(tmp_path):
+def test_zero_volume_etf_quotes_remain_local_and_outside_default_exports(tmp_path):
     with DuckDBWriter(":memory:") as writer:
         writer.conn.execute("""INSERT INTO stocks(symbol,date,open,close,high,low,volume)
             VALUES ('511230.SS','2026-06-23',100.391,100.391,100.391,100.391,0),
@@ -156,13 +156,12 @@ def test_zero_volume_etf_quotes_survive_full_and_delta_exports(tmp_path):
         stocks = tmp_path / "full"
         stocks.mkdir()
         writer._export_stocks_batch(stocks, market="cn")
-        frame = pd.read_parquet(stocks / "511230.SS.parquet")
-        assert frame.close.tolist() == [100.391, 100.4]
+        assert not (stocks / "511230.SS.parquet").exists()
         delta = tmp_path / "delta"
         delta.mkdir()
         writer._export_delta_stocks_table(delta, "2026-06-23", "2026-06-24", market="cn")
-        frame = pd.read_parquet(delta / "511230.SS.parquet")
-        assert frame.close.tolist() == [100.4]
+        assert not (delta / "511230.SS.parquet").exists()
+        assert writer.conn.execute("SELECT COUNT(*) FROM stocks").fetchone()[0] == 2
 
 
 def test_metadata_name_cleanup_preserves_other_source_fields():
@@ -185,7 +184,7 @@ def test_cn_stock_coverage_preserves_classification_and_all_history():
             ('300001.SZ','2026-12-14'), ('600000.SS','2000-01-01'),
             ('589000.SS','2026-12-15'), ('AAPL','2026-12-16'),
             ('000300.SS','1980-01-01'), ('159006.SZ','2026-12-17')""")
-        assert writer._stock_coverage("cn") == (dt.date(2000, 1, 1), dt.date(2026, 12, 15), 4)
+        assert writer._stock_coverage("cn") == (dt.date(2000, 1, 1), dt.date(2026, 12, 14), 3)
         writer.conn.execute("DELETE FROM stocks")
         assert writer._stock_coverage("cn") == (None, None, 0)
 
@@ -282,12 +281,12 @@ class TestStocksBatchExport:
         frame = pd.read_parquet(tmp_path / '000001.SZ.parquet')
         assert '2025-01-08' not in frame['date'].dt.strftime('%Y-%m-%d').tolist()
 
-    def test_etfs_export_with_stored_limits_and_prices(self, tmp_path):
+    def test_etfs_remain_local_with_stored_limits_and_prices(self, tmp_path):
         self.writer.conn.execute("INSERT INTO stock_metadata(symbol,security_type) VALUES ('159919.SZ','etf')")
         self.writer.conn.execute("INSERT INTO stocks(symbol,date,open,close,high,low,volume,money,high_limit,low_limit) VALUES ('159919.SZ','2025-01-06',1.234,1.235,1.24,1.23,100,123.5,1.4,1.1)")
         self.writer._export_stocks_batch(tmp_path)
-        row = pd.read_parquet(tmp_path / '159919.SZ.parquet').iloc[0]
-        assert row['close'] == 1.235 and row['high_limit'] == 1.4 and row['low_limit'] == 1.1
+        assert not (tmp_path / '159919.SZ.parquet').exists()
+        assert self.writer.conn.execute("SELECT close,high_limit,low_limit FROM stocks WHERE symbol='159919.SZ'").fetchone() == (1.235,1.4,1.1)
 
     def test_export_preserves_source_preclose_and_limits(self, tmp_path):
         self.writer.conn.execute("UPDATE stocks SET high_limit=9.99,low_limit=7.77 WHERE symbol='600000.SS' AND date='2025-01-06'")

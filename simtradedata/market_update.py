@@ -218,6 +218,9 @@ def update_market(market, data_dir, cache_dir, start="2015-01-01", batch_size=25
                 "completed": {}, "failed": {}, "written_rows": 0, "run_written_rows": 0,
                 "missing_dates": {}, "minutes_downloaded": False}
     securities = catalogue(market, cache)
+    if any(item.get('kind') not in {'EQUITY', 'ETF'} for item in securities):
+        securities = catalogue(market, cache, refresh=True)
+    catalogue_types = [{'symbol': item['symbol'], 'security_type': item['kind']} for item in securities]
     if symbols:
         unknown = set(symbols) - {item["symbol"] for item in securities}
         if unknown:
@@ -226,6 +229,8 @@ def update_market(market, data_dir, cache_dir, start="2015-01-01", batch_size=25
         if unknown:
             raise ValueError("所选证券不在此市场目录中：" + ", ".join(sorted(unknown)))
         securities = [item for item in securities if item["symbol"] in symbols]
+    else:
+        securities = [item for item in securities if item['kind'] == 'EQUITY']
     def publish(event):
         print(json.dumps(event), flush=True)
         if progress_callback:
@@ -247,6 +252,7 @@ def update_market(market, data_dir, cache_dir, start="2015-01-01", batch_size=25
         raise ValueError("No daily data published within the requested range")
     exclusive = (end + timedelta(days=1)).isoformat()
     writer = DuckDBWriter(str(Path(data_dir) / f"{market}.duckdb"))
+    writer.write_stock_metadata(pd.DataFrame(catalogue_types))
     state_path = cache / "update.json"
     previous = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
     report = {
@@ -305,6 +311,7 @@ def update_market(market, data_dir, cache_dir, start="2015-01-01", batch_size=25
                 {
                     "symbol": symbol,
                     "stock_name": item["name"],
+                    "security_type": item['kind'],
                     "listed_date": str(listed) if epoch else stored_listing.get(symbol),
                 }
             )
@@ -493,6 +500,11 @@ def expected_securities(connection, market, start, end, symbols=None, catalogue_
         if item.get("first_trade_ms"):
             bounds[symbol][0] = pd.Timestamp(item["first_trade_ms"], unit="ms", tz="UTC").tz_convert(MARKETS[market]["timezone"]).date()
     selected = list(symbols) if symbols is not None else sorted({item["symbol"] for item in catalogue_rows} if catalogue_rows else bounds)
+    if symbols is None:
+        funds = {item['symbol'] for item in catalogue_rows if item.get('kind') == 'ETF'}
+        if 'stock_metadata' in tables and 'security_type' in columns:
+            funds.update(row[0] for row in connection.execute("SELECT symbol FROM stock_metadata WHERE lower(security_type)='etf'").fetchall())
+        selected = [symbol for symbol in selected if symbol not in funds]
     first, last = pd.Timestamp(start).date(), pd.Timestamp(end).date()
     rows = []
     for symbol in selected:
@@ -553,13 +565,24 @@ def update_cn(data_dir, start):
     }
 
 
+def _download_extensions(market, data_dir, start, symbols):
+    from simtradedata.web.market_daily import run
+    from simtradedata.web.plans import validate_request
+    request = validate_request({'market': market, 'dataset': 'daily', 'mode': 'auto',
+        'start_date': start, 'end_date': str(completed_session(market)),
+        'symbols': [symbol.strip() for symbol in symbols]})
+    result = run(data_dir, request, lambda **event: print(json.dumps(event), flush=True))
+    return {'status': 'partial' if result['failed_units'] else 'completed', **result}
+
+
 def main(argv=None):
     from simtradedata.utils.paths import get_data_path, get_project_root
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=get_data_path())
     parser.add_argument("--cache-dir", type=Path, required=True)
-    parser.add_argument("--markets", default="cn,us,hk,tw,de")
+    parser.add_argument("--markets", default="cn")
+    parser.add_argument("--symbols", help="Comma-separated overseas extension symbols; required for overseas markets")
     parser.add_argument("--start-date", default="2015-01-01")
     args = parser.parse_args(argv)
     logging.getLogger("simtradedata.fetchers.yfinance_fetcher").setLevel(
@@ -570,6 +593,10 @@ def main(argv=None):
     markets = args.markets.split(",")
     if not markets or any(market not in {*MARKETS, "cn"} for market in markets):
         parser.error("Expected cn,us,hk,tw,de market codes")
+    if any(market != 'cn' for market in markets) and (len(markets) != 1 or not args.symbols):
+        parser.error('Overseas extensions require one market and explicit --symbols')
+    if args.symbols and markets == ['cn']:
+        parser.error('Use download_extension.py for selected domestic ETFs')
     args.data_dir.mkdir(parents=True, exist_ok=True)
     summary_path = args.cache_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
@@ -580,9 +607,7 @@ def main(argv=None):
             summary[market] = (
                 update_cn(args.data_dir, args.start_date)
                 if market == "cn"
-                else update_market(
-                    market, args.data_dir, args.cache_dir, args.start_date
-                )
+                else _download_extensions(market, args.data_dir, args.start_date, args.symbols.split(','))
             )
         except Exception as error:  # noqa: BLE001
             summary[market] = {"status": "failed", "reason": str(error)}

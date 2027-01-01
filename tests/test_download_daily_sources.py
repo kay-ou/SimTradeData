@@ -2,6 +2,7 @@
 
 import sys
 
+import pandas as pd
 import pytest
 
 from scripts import download
@@ -9,6 +10,7 @@ from scripts import download
 
 def setup_download(monkeypatch, args, tdx_ok=True):
     calls = []
+    monkeypatch.setattr('simtradedata.etf_research.default_end_date', lambda through=None: pd.Timestamp('2026-11-27'))
     monkeypatch.setattr(sys, "argv", ["download.py", *args])
     monkeypatch.setattr(download, "print_data_status", lambda: None)
     def accept(data_dir, scopes, failures=(), **kwargs):
@@ -42,7 +44,7 @@ def test_default_download_uses_tdx_and_mootdx_only_for_extras(monkeypatch):
     assert calls[1][0] == "mootdx"
     assert calls[1][1]["skip_ohlcv"] is True
     assert calls[2] == "baostock"
-    assert calls[3] == "etf"
+    assert "etf" not in calls
 
 
 def test_tdx_source_only_downloads_prices_and_calendar(monkeypatch):
@@ -126,7 +128,7 @@ def test_etf_only_failure_is_reported(monkeypatch):
 
 @pytest.mark.parametrize('phase',['run_mootdx_download','run_baostock_download','run_etf_research','run_calendar_sync'])
 def test_requested_enrichment_failure_is_not_a_successful_daily_update(monkeypatch, phase):
-    setup_download(monkeypatch, [])
+    setup_download(monkeypatch, ['--etf-symbols','513100.SS'] if phase == 'run_etf_research' else [])
     monkeypatch.setattr(download,phase,lambda *args,**kwargs:False)
     with pytest.raises(SystemExit) as error:
         download.main()
@@ -156,11 +158,11 @@ def test_etf_default_cutoff_is_resolved_when_its_stage_starts(tmp_path, monkeypa
     from simtradedata import etf_research as research
 
     runner = download.run_etf_research
-    calls = setup_download(monkeypatch, [] if end is None else ["--etf-end-date", end])
+    calls = setup_download(monkeypatch, ["--etf-symbols", "513100.SS", *([] if end is None else ["--etf-end-date", end])])
     monkeypatch.setattr(download, "run_etf_research", runner)
     monkeypatch.setattr(download, "DEFAULT_DB_PATH", str(tmp_path / "cn.duckdb"))
     cutoff = [pd.Timestamp("2026-11-27")]
-    monkeypatch.setattr(research, "default_end_date", lambda: cutoff[0])
+    monkeypatch.setattr(research, "default_end_date", lambda through=None: cutoff[0])
 
     def primary():
         cutoff[0] = pd.Timestamp("2026-11-30")
@@ -193,7 +195,7 @@ def test_research_lock_contention_preserves_download_dispatch(tmp_path, monkeypa
     from simtradedata.utils.process_lock import ProcessLock
 
     real_runner = download.run_etf_research
-    calls = setup_download(monkeypatch, ["--source", source])
+    calls = setup_download(monkeypatch, ["--source", source, *(["--etf-symbols", "513100.SS"] if source == "all" else [])])
     monkeypatch.setattr(download, "run_etf_research", real_runner)
     monkeypatch.setattr(download, "DEFAULT_DB_PATH", str(tmp_path / "cn.duckdb"))
     with ProcessLock(str(tmp_path / ".etf-research.lock")):

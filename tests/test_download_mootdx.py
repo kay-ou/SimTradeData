@@ -478,7 +478,7 @@ def test_cli_cannot_accept_xdxr_success_when_requested_ohlcv_is_missing_or_inval
         refresh_fundamentals=False,skip_ohlcv=skip_ohlcv,skip_bonus_fix=True)
     monkeypatch.setattr(argparse.ArgumentParser,'parse_args',lambda self,argv:args)
     monkeypatch.setattr(download_mootdx,'download_all_data',lambda **kwargs:{'failed_units':[]})
-    monkeypatch.setattr(update_validation,'completed_session',lambda market:'2026-12-04')
+    monkeypatch.setattr(update_validation,'completed_session',lambda market, through=None:'2026-12-04')
     assert download_mootdx.main([]) == (0 if skip_ohlcv else 1)
 
 

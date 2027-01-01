@@ -109,7 +109,7 @@ CN 完整包的 `manifest.json` 同样保留财报历史时点与证券池尚未
 
 ## ETF日线历史覆盖
 
-股票和ETF采用相同的智能补齐原则，普通ETF价格回测不要求PCF。通达信官方历史包为批量来源，目录中遗漏的已上市ETF通过Mootdx分页补充，必要时依次尝试腾讯证券、东方财富未复权日线。具体操作见[网页指南](WEB_DATA_ADMIN.md#etf-选择与回测)。
+默认股票数据与ETF扩展分开交付，普通ETF价格回测不要求PCF。默认Desk包排除ETF；需要ETF时使用独立K线扩展入口。旧的明确指定ETF核验仍可通过Mootdx分页补充，必要时依次尝试腾讯证券、东方财富未复权日线。具体操作见[网页指南](WEB_DATA_ADMIN.md#etf-选择与回测)。
 
 当前目录不等于历史证券池；有记录和源包日期全部入库也不能证明上市以来无缺口。未上市、募集失败和非独立交易份额按真实生命周期或交易代码处理，不生成上市前价格。沪市目录来自官方分页，深市当前发现依赖通达信目录，完整历史退市名单仍需核验。
 
@@ -215,3 +215,39 @@ uv run python -m scripts.check_mootdx_interfaces \
 | Yahoo Chart直连 | 候选访问方式 | 与现有yfinance共用Yahoo上游，不计作独立抗故障来源 |
 
 美股继续使用现有价格口径。新下载不再以OHLC均价乘成交量填造 `money`；缺失值在导出中保持NULL。历史估算值没有来源证明，不自动批量覆盖，也不宣称真实成交额已完整。
+
+## 可转债基础资料（2026-12-31新增）
+
+已接入东方财富 `RPT_BOND_CB_LIST` 沪深来源目录，实测完整分页取得1,067条记录。来源包含已退市、待上市及历史分离式债券；这是来源目录覆盖，不能等同于券商当前可交易名单或历史回测证券池。其他市场记录未混入沪深目录。
+
+字段依据PTrade API文档仓库的`ptradeAPI/docs/original/Ptrade东莞.md`原文中 `get_cb_info()` 的字段定义核对。这里只确认数据字段子集，没有PTrade平台实测，不承诺不同券商的完整调用兼容。
+
+| 确认字段 | 来源 | 口径 |
+| --- | --- | --- |
+| `bond_code/bond_name` | `SECUCODE/SECURITY_NAME_ABBR` | 来源市场校验后转换为`.SS/.SZ` |
+| `stock_code/stock_name` | `CONVERT_STOCK_CODE/SECURITY_SHORT_NAME` | 正股市场独立识别，不沿用债券市场 |
+| `list_date` | `LISTING_DATE` | YYYYMMDD；待上市或未知时保持空 |
+| `convert_date/maturity_date` | `TRANSFER_START_DATE/EXPIRE_DATE` | 转股起始日、到期日，YYYYMMDD |
+| `convert_price` | 行情附加字段`TRANSFER_PRICE` | 当前转股价，元；不使用`INITIAL_TRANSFER_PRICE`替代 |
+| `convert_value` | 行情附加字段`TRANSFER_VALUE` | 来源转股价值，元，不用不同时间的正股价格重算 |
+| `premium_rate` | 行情附加字段`TRANSFER_PREMIUM_RATIO` | 来源溢价率百分数，可为负 |
+
+`get_cb_info`按观察日筛除来源已知的待上市、已退市及已到期记录，不按是否有报价剔除停牌或缺报价证券；完整来源记录仍由`get_convertible_bonds`保留。该筛选不确认券商交易权限。`convert_rate` 缺少确认口径，未推算。缺失报价或日期保持NULL。行情附加字段分批获取，不能视为同一交易所时刻的原子快照，也没有补造行情时间戳。
+
+```python
+from simtradedata.router import SmartRouter
+
+with SmartRouter() as router:
+    info = router.get_cb_info()  # 按来源已知生命周期筛选的当前字段子集
+    catalogue = router.get_convertible_bonds()  # 含生命周期、观察时间和原始记录
+```
+
+每次下载按实际UTC观察时间保留一个完整快照，不把上市日或转股日当成首次获知时间。快照保存到DuckDB的`convertible_bonds`，完整CN导出包含`metadata/convertible_bonds.parquet`；历史观察版本均保留，当前快照应按最大`observed_at`选取。原始记录、请求参数和SHA256同时保存。观察版本不能恢复首次采集之前的历史转股价。
+
+```bash
+uv run python scripts/download_convertible_bonds.py
+# 使用独立数据库
+uv run python scripts/download_convertible_bonds.py --db-path /path/to/cn.duckdb
+```
+
+分页必须满足来源声明的总页数及总记录数；重复证券、分页漂移、字段或哈希不符时验收失败。接口失败或目录为空时保留旧快照，不把部分返回当作完整名单。该独立命令不下载债券历史行情，不自动更改股票池，也不提供账户申购、可交易状态或券商库存数据。

@@ -6,15 +6,17 @@ FETCHER_REGISTRY = {
     "etf_pcf": "simtradedata.fetchers.etf_pcf_fetcher.EtfPcfFetcher",
     "mootdx": "simtradedata.fetchers.mootdx_unified_fetcher.MootdxUnifiedFetcher",
     "eastmoney": "simtradedata.fetchers.eastmoney_fetcher.EastMoneyFetcher",
+    "tencent": "simtradedata.fetchers.tencent_fetcher.TencentFetcher",
     "baostock": "simtradedata.fetchers.unified_fetcher.UnifiedDataFetcher",
     "yfinance": "simtradedata.fetchers.yfinance_fetcher.YFinanceFetcher",
 }
 
 # data_type -> market -> [source priority list]
 DEFAULT_ROUTE_TABLE = {
+    "convertible_bonds": {"cn": ["eastmoney"]},
     "etf_pcf": {"cn": ["etf_pcf"]},
     "daily_bars": {
-        "cn": ["mootdx", "eastmoney", "baostock"],
+        "cn": ["mootdx", "eastmoney", "tencent", "baostock"],
         "us": ["yfinance"],
         "hk": ["yfinance"],
         "tw": ["yfinance"],

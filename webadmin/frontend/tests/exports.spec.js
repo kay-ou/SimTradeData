@@ -10,7 +10,7 @@ test('generate and download a real backtest package; retain it across page reloa
   await expect(panel.getByRole('button', { name: '生成数据包' })).toBeEnabled();
   await panel.getByRole('button', { name: '生成数据包' }).click();
   await expect(panel).toContainText('回测数据包已生成', { timeout: 30000 });
-  await expect(panel).toContainText('ETF 3 只');
+  await expect(panel).toContainText('ETF 0 只');
   const downloaded = page.waitForEvent('download');
   await panel.getByRole('link', { name: /下载数据包/ }).click();
   const file = await downloaded;
@@ -20,8 +20,7 @@ test('generate and download a real backtest package; retain it across page reloa
   await page.reload();
   await expect(panel.getByRole('link', { name: /下载数据包/ })).toBeVisible();
   await expect(page.locator('.export-progress')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '已是最新', exact: true })).toBeDisabled();
-  await expect(page.getByLabel('已保存的股票与ETF行情')).toContainText('3 只 · 9 条日线');
+  await expect(panel.getByLabel('导出市场')).toHaveValue('cn');
   await page.screenshot({ path: '/tmp/simtrade-data-export-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

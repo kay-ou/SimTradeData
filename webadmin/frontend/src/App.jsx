@@ -51,7 +51,7 @@ export default function App() {
   }, [form.market]);
 
   useEffect(() => {
-    if ((form.dataset === 'pcf' && !form.symbols.trim()) || autoRange || active || !form.start_date || !form.end_date || form.start_date > form.end_date) return;
+    if (((form.dataset === 'pcf' || form.market !== 'cn') && !form.symbols.trim()) || autoRange || active || !form.start_date || !form.end_date || form.start_date > form.end_date) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       api('/api/plans', requestFrom(form), controller.signal)
@@ -63,7 +63,7 @@ export default function App() {
 
   useEffect(() => {
     if (!autoRange || active) return;
-    if (form.dataset === 'pcf' && !form.symbols.trim()) { setPreview(null); setRecommendation(null); setError(''); return; }
+    if ((form.dataset === 'pcf' || form.market !== 'cn') && !form.symbols.trim()) { setPreview(null); setRecommendation(null); setError(''); return; }
     const controller = new AbortController();
     let catalogueTimer;
     setPreview(null); setRecommendation(null);
@@ -192,10 +192,10 @@ export default function App() {
   </>;
   return <>
     <header><div className="header-inner"><a className="brand" href="/">SimTradeData<span>{t("数据管理")}</span></a><select className="language-select" aria-label="Language / Sprache / 语言" value={language} onChange={event => setLanguage(event.target.value)}><option value="zh">简体中文</option><option value="en">English</option><option value="de">Deutsch</option><option value="zh-TW">繁體中文（台灣）</option><option value="zh-HK">繁體中文（香港）</option></select></div></header>
-    <main><div className="page-heading"><div><h1>{t("准备回测数据")}</h1><p>{t("股票与ETF一起更新，已有有效数据自动跳过。")}{t("更新完成后，生成并下载下方的数据包。")}</p></div><RestartButton active={Boolean(active) || pending} /></div>
+    <main><div className="page-heading"><div><h1>{t("准备回测数据")}</h1><p>{t("境内股票使用默认数据包；ETF及海外标的按需获取扩展数据。")}</p></div><RestartButton active={Boolean(active) || pending} /></div>
       {!active && <UpdateForm catalogue={catalogue} lastJob={jobs[0]} onRecheck={() => setRefresh(value => value + 1)} onTaskDetails={() => { const details = document.querySelector('#tasks .failures'); if (details) { details.open = true; details.scrollIntoView({ behavior: 'smooth', block: 'center' }); } }} autoRange={autoRange} onAutoRange={selectAutoRange} recommendation={recommendation} form={form} setForm={setForm} preview={preview} onDownload={start} pending={pending} active={Boolean(active)} error={error} onCoverage={viewCoverage} onRepair={repair} />}
       <Tasks jobs={jobs.filter(job => job.request.dataset !== 'export')} onCancel={cancel} onRetry={retry} />
-      <ExportPanel selectedMarket={form.market} active={active} pending={pending} refresh={refresh} job={jobs.find(job => job.request.dataset === 'export')} onExport={startExport} onCancel={cancel} />
+      <ExportPanel active={active} pending={pending} refresh={refresh} job={jobs.find(job => job.request.dataset === 'export')} onExport={startExport} onCancel={cancel} />
       {active ? <details className="background-data"><summary>{t("查看已有数据与数据源")}</summary>{storedData}</details> : storedData}
       <Settings active={active} />
       <footer>{t("仅连接本机数据目录。最新快照不计入历史覆盖；未发布或不可获取的数据不会被填造。")}</footer>

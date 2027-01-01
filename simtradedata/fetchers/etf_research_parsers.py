@@ -3,6 +3,7 @@
 import json
 import re
 from html.parser import HTMLParser
+from io import StringIO
 
 import numpy as np
 import pandas as pd
@@ -61,6 +62,55 @@ def clean_daily(frame, positive, cutoff):
         or not (frame[positive] > 0).all().all()
     ):
         raise ValueError("有效价格/净值缺失或非正")
+    return frame
+
+
+def vix_frame(text, start, cutoff):
+    """Cboe VIX daily index points; no traded volume or inferred publication."""
+    frame = pd.read_csv(StringIO(text), dtype=str)
+    fields = ['DATE', 'OPEN', 'HIGH', 'LOW', 'CLOSE']
+    if not set(fields) <= set(frame):
+        raise ValueError('Cboe VIX CSV缺少日期或OHLC字段')
+    frame = frame[fields].rename(columns=str.lower)
+    frame['date'] = pd.to_datetime(frame['date'], format='%m/%d/%Y', errors='raise')
+    frame = frame[frame.date.between(start, cutoff)].copy()
+    prices = ['open', 'high', 'low', 'close']
+    for field in prices:
+        frame[field] = pd.to_numeric(frame[field], errors='raise')
+    frame = clean_daily(frame, prices, cutoff)
+    if (frame.high < frame[['open', 'close', 'low']].max(axis=1)).any() or (
+        frame.low > frame[['open', 'close', 'high']].min(axis=1)
+    ).any():
+        raise ValueError('Cboe VIX OHLC边界无效')
+    frame['published_at'] = pd.Series(pd.NaT, index=frame.index, dtype='datetime64[ns, UTC]')
+    frame['available_at'] = pd.Series(pd.NaT, index=frame.index, dtype='datetime64[ns, UTC]')
+    frame['signal_eligible'] = False
+    return frame
+
+
+def treasury_yield_frame(text, start, cutoff):
+    """FRED H.15 constant-maturity yields in percent, without filling gaps."""
+    frame = pd.read_csv(StringIO(text), dtype=str, keep_default_na=False)
+    fields = {'observation_date': 'date', 'DGS3MO': 'yield_3m_pct',
+              'DGS2': 'yield_2y_pct', 'DGS10': 'yield_10y_pct'}
+    if not set(fields) <= set(frame):
+        raise ValueError('FRED收益率CSV缺少日期或预期序列')
+    frame = frame[list(fields)].rename(columns=fields)
+    frame['date'] = pd.to_datetime(frame['date'], format='%Y-%m-%d', errors='raise')
+    frame = frame[frame.date.between(start, cutoff)].copy()
+    rates = ['yield_3m_pct', 'yield_2y_pct', 'yield_10y_pct']
+    for field in rates:
+        frame[field] = pd.to_numeric(frame[field].mask(frame[field].isin(['', '.'])), errors='raise')
+        if not np.isfinite(frame[field].dropna()).all():
+            raise ValueError('FRED收益率包含非有限值')
+    frame = clean_daily(frame, [], cutoff)
+    frame = frame.dropna(subset=rates, how='all').reset_index(drop=True)
+    if frame.empty:
+        raise ValueError('FRED收益率缺少可用观测')
+    frame['spread_10y_2y_pp'] = frame['yield_10y_pct'] - frame['yield_2y_pct']
+    frame['published_at'] = pd.Series(pd.NaT, index=frame.index, dtype='datetime64[ns, UTC]')
+    frame['available_at'] = pd.Series(pd.NaT, index=frame.index, dtype='datetime64[ns, UTC]')
+    frame['signal_eligible'] = False
     return frame
 
 

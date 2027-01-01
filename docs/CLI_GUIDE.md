@@ -4,6 +4,16 @@
 
 先在项目根目录运行 `uv sync`。命令行下载和网页更新不要同时写入同一个数据库。
 
+## 标的数据边界
+
+默认Desk数据包和默认股票更新排除ETF自动采集。ETF作为K线扩展标的按需下载，不要求财务、板块或PCF：
+
+```bash
+uv run python scripts/download_extension.py --symbol 159919.SZ --start-date 2020-01-01
+```
+
+结果保存在`data/extensions/etf/<symbol>/1d/`，包含K线和接口白名单清单；Desk需消费清单来限制不支持的数据接口，并提供相应交易规则。现有ETF研究与指定ETF核验入口保留，但不混入默认股票包。详见[标的数据范围](DATA_ASSET_SCOPE.md)。
+
 ## 更新验收
 
 所有更新入口在写入结束、关闭数据库连接后验收本次请求的数据集、证券和日期范围。阶段报错、历史缺口、未入库的源包记录、失效回执或必要字段异常会使命令返回非零退出码；已保存的有效记录保留，未解决项写入 `data/validation_runs/*.json`。写入数量或全库最大日期不能替代验收。网页任务同样需要验收通过才能显示完成。
@@ -54,7 +64,7 @@ uv run python scripts/download.py --source baostock
 
 **数据源分工说明**
 
-统一命令现在还会自动更新ETF研究补充数据，默认使用补采阶段开始时的本地ETF池。首次统一下载会先导入TDX行情，可能因此选择完整的本地ETF池；只有该阶段开始时池仍为空，才回退到纳指、标普500、黄金、沪深300四只核心ETF。数据单独保存在`data/etf_research/`，与PCF类似，不改变股票行情表的口径。
+默认统一命令不运行ETF研究补充更新；明确使用`--source etf`或在`--source all`中指定`--etf-symbols`才会运行。研究入口使用补采阶段开始时的本地ETF池。研究入口可以选择已有本地ETF池；只有该阶段开始时池仍为空，才回退到纳指、标普500、黄金、沪深300四只核心ETF。数据单独保存在`data/etf_research/`，与PCF类似，不改变股票行情表的口径。
 
 默认ETF池排除本地已核实、截至更新截止日期已退市的证券，保留其历史文件；显式指定代码仍可检查历史来源。货币ETF按来源类型保存万份收益和七日年化百分比至`money_market/`，不生成普通基金净值，也不虚构公布时间。命令行分别报告更新失败和资料不完整：来源没有公告时可保存其他可用资料，但仍保留待重试状态；来源无记录、页面失效与校验错误分别记录原因。
 
@@ -78,11 +88,21 @@ uv run python scripts/download.py --skip-etf-research
 uv run python scripts/download_etf_research.py --data-dir data --restore-dataset nav/513100.SS --restore-file /path/to/backup/etf_research/nav/513100.SS.parquet
 ```
 
-`--start-date`（统一入口的`--etf-start-date`）限制H10汇率公布归档的起始范围，并参与刷新回执判断，不改变参照指数请求范围：Nasdaq和Yahoo指数固定从2010-01-01请求，沪深300备用行情请求从1990-01-01开始，黄金接口使用来源默认范围。ETF净值、份额和公告获取来源提供的历史，ETF备用行情从1990-01-01请求；各资料按截止日期过滤。恢复操作要求备份SHA256与当前清单完全一致，不接受部分历史或其他版本；恢复后重新运行更新或导出。没有同版本备份时应先找回原文件，不能通过`--refresh`绕过历史保护。`--source etf`不能与`--skip-etf-research`同时使用。
+`--start-date`（统一入口的`--etf-start-date`）限制H10汇率公布归档、VIX和美国国债收益率的起始范围，并参与刷新回执判断，不改变其他参照指数请求范围：Nasdaq和Yahoo指数固定从2010-01-01请求，沪深300备用行情请求从1990-01-01开始，黄金接口使用来源默认范围。ETF净值、份额和公告获取来源提供的历史，ETF备用行情从1990-01-01请求；各资料按截止日期过滤。恢复操作要求备份SHA256与当前清单完全一致，不接受部分历史或其他版本；恢复后重新运行更新或导出。没有同版本备份时应先找回原文件，不能通过`--refresh`绕过历史保护。`--source etf`不能与`--skip-etf-research`同时使用。
 
-包括单位/累计净值、历史份额与期间申赎、定期报告日期、纳指及标普价格/总收益指数、沪深300、Au99.99和美联储H10人民币汇率公布归档。ETF未复权行情优先复用已更新的本地行情；缺失或落后时才查询备用来源。默认截止日期随中国时区当前日期推进，开市日15:30之前使用已结束的前一工作日，节假日的实际最后行情日期以来源为准。
+包括单位/累计净值、历史份额与期间申赎、定期报告日期、纳指及标普价格/总收益指数、沪深300、Au99.99、美联储H10人民币汇率公布归档、Cboe VIX及美国国债收益率。ETF未复权行情优先复用已更新的本地行情；缺失或落后时才查询备用来源。默认截止日期随中国时区当前日期推进，开市日15:30之前使用已结束的前一工作日，节假日的实际最后行情日期以来源为准。
 
 六小时内，同一ETF或参照单元在相同解析版本、实际检查范围内会跳过；日期推进、解析代码变化或六小时后再次更新会重查可变源，避免周末或同日稍后公布的净值一直漏采。`--refresh`可强制重新请求。缩短刷新范围不会把此前较长范围标成已刷新，更新一只ETF也不会替其他ETF确认解析器已升级。
+
+新增参考数据在明确执行ETF研究补充更新时采集，可用独立研究导出获取；默认Desk股票包不包含它们，无需账号或API Key：
+
+| 数据集 | 来源与字段 | 单位 |
+| --- | --- | --- |
+| `indexes/vix` | Cboe官方历史CSV；`open/high/low/close` | 波动率指数点数，无成交量 |
+| `rates/us_treasury` | FRED转发美联储H.15；`yield_3m_pct/yield_2y_pct/yield_10y_pct` | 国债恒定期限年化收益率，百分数，例如4.5表示4.5% |
+| 同一收益率文件的 `spread_10y_2y_pp` | 10年减2年收益率；任一期缺失则保持空值 | 百分点，可为负 |
+
+收益率不会换算为每日回报或债券价格，节假日及缺失观测不前向填充。两类来源提供当前历史快照，未提供逐日原始公布版本；`published_at`和`available_at`保持未知，`signal_eligible=False`，不能直接按观测日期生成历史交易信号。原始响应、抓取时间及哈希随数据保存。最新观测日期以来源为准，刷新成功不等于历史完整或已公布至请求截止日。VIX请求范围内的OHLC异常会拒绝保存，范围外的早期异常不影响正常区间更新；失败保留已有版本。
 
 本地ETF行情新增或修订、影响截止行情日的日历变化，也会使该ETF刷新回执失效；备用行情补齐缺失日期时保留重叠日期的本地修订。合并后的未复权行情逐条保留`source`，混合来源不会统一标成最新来源。H10清单单独记录请求的归档起始范围，刷新时不会以更早的观测日期反复扩大回溯；重抓归档写入独立快照，核验通过后才可复用，不覆盖此前的来源证据。
 
@@ -104,12 +124,12 @@ ETF最后应有行情日沿用本地已核实的退市日期和停牌记录；�
 
 历史研究输入、结果及旧脚本位于 `data/etf_research/archive/` 和 `research_runs/`，与正式 `manifest.json`、`versions/`、`raw/` 分开管理。完整导出只带清单引用的数据及来源证据，不打包整份研究目录。归档快照不会自动登记为正式补采数据，覆盖以生产清单及实际记录为准。
 
-完整Parquet导出和网页下载包会附带`etf_research/`及原始来源、请求参数、抓取时间和哈希。现有股票增量包协议没有增加这些辅助目录，补充资料使用完整导出或本地更新目录。免费接口的覆盖不能保证完整：净值公布时间缺失时`signal_eligible=False`，份额为期间汇总，Au99.99历史日线时点尚未核实，H10按公布日期结束后才能使用，不能当作中国同日即期汇率。
+ETF研究资料保留`etf_research/`及原始来源、请求参数、抓取时间和哈希，独立研究导出可携带这些证据；默认股票完整包及网页下载包不附带该目录。现有股票增量包协议没有增加这些辅助目录，补充资料使用独立研究导出或本地更新目录。免费接口的覆盖不能保证完整：净值公布时间缺失时`signal_eligible=False`，份额为期间汇总，Au99.99历史日线时点尚未核实，H10按公布日期结束后才能使用，不能当作中国同日即期汇率。
 
 | 数据类型 | 负责数据源 | 原因 |
 |---------|-----------|------|
 | 行情 OHLCV（每日/全历史） | TDX 日线包 | 最快，批量导入源包所含历史与最新日线，大小随来源变化 |
-| 行情 OHLCV（逐证券查询） | Mootdx，失败后使用 EastMoney、BaoStock | 已恢复匿名初始化，支持股票与ETF历史分页 |
+| 行情 OHLCV（逐证券查询） | Mootdx，失败后依次使用 EastMoney、腾讯、BaoStock | 已恢复匿名初始化，支持股票与ETF历史分页 |
 | 除权除息 (XDXR) | Mootdx | 数据更完整 |
 | 批量财务数据 | Mootdx | 一个ZIP=所有股票，远优于逐股查询 |
 | 估值 PE/PB/PS/换手率 | BaoStock | 独有数据 |
@@ -117,7 +137,17 @@ ETF最后应有行情日沿用本地已核实的退市日期和停牌记录；�
 | 指数成分股 | BaoStock | 独有数据 |
 | 交易日历 | BaoStock | 独立交易所日历 |
 | 基准指数 | TDX 日线包 / BaoStock | 批量导入 / 逐指数查询 |
-| ETF研究补充资料 | 天天基金（基金资料）、东方财富（沪深300及备用行情）、Nasdaq、Yahoo、上海黄金交易所、美联储H10 | 保留不同价格口径、原始来源和实际公布日期 |
+| ETF研究补充资料 | 天天基金（基金资料）、东方财富（沪深300及备用行情）、Nasdaq、Yahoo、上海黄金交易所、美联储H10、Cboe、FRED | 保留不同价格口径、原始来源和实际公布日期 |
+
+统一日线路由的顺序为 `mootdx → eastmoney → tencent → baostock`。腾讯无需账号或 API Key，仅接入沪深股票和ETF日线；价格不复权，成交量统一为股/份，成交额为元。腾讯的普通 `fqkline` 响应可能没有实际成交额，因此复用已有ETF的 `newfqkline` 接口；不以价格乘成交量估算成交额。来源切换思路参考 [OpenBar](https://github.com/margbug01/OpenBar/tree/main/work/market)，保留本项目的回测价格口径。
+
+可单独检查腾讯来源，避免其他来源的成功掩盖故障：
+
+```bash
+uv run python -m scripts.check_data_sources --sources tencent --attempts 1
+```
+
+单源查询可使用 `SmartRouter(config={"daily_bars": {"cn": ["tencent"]}})` 的 `get_daily_bars(symbol, start_date, end_date)`；结果的 `attrs["source"]` 标记实际来源。腾讯响应缺少成交额、只返回复权数据或单位校验失败时拒绝使用；限流和连接失败进入共享冷却。公开接口可能变化，空结果不代表停牌，也不代表历史已经完整。
 
 **单独使用某个数据源**
 
@@ -142,25 +172,27 @@ uv run python scripts/download_daily_extras.py
 uv run python scripts/download_daily_extras.py --days 7
 ```
 
-**美股数据下载（yfinance）**
-
-使用 yfinance 免费获取美股数据，无需 API Key：
+**可转债基础资料（PTrade确认字段子集）**
 
 ```bash
-# 下载美股证券池（OHLCV、财务、估值和元数据按来源可用范围）
-uv run python scripts/download_us.py
-
-# 指定股票（小规模测试）
-uv run python scripts/download_us.py --symbols AAPL,MSFT,GOOGL
-
-# 仅下载行情数据（跳过耗时的逐股财务和元数据）
-uv run python scripts/download_us.py --skip-fundamentals --skip-metadata
-
-# 指定起始日期
-uv run python scripts/download_us.py --start-date 2020-01-01
+uv run python scripts/download_convertible_bonds.py
+uv run python scripts/download_convertible_bonds.py --db-path data/cn.duckdb
 ```
 
-美股代码格式：`AAPL.US`（与 A 股 `600000.SS` 保持 `{code}.{market}` 一致），数据存入独立数据库 `data/us.duckdb`。
+无需账号，下载沪深来源目录并验收完整分页、原始记录哈希及实际入库。保存当前转股价、转股价值、溢价率、正股和生命周期日期，按UTC观察时间保留快照；完整CN导出会附带`metadata/convertible_bonds.parquet`。来源包含历史及待上市记录，不代表券商可交易名单；未知转股比例不推算。详见[字段与版本边界](PTRADE_DATA_COVERAGE.md#可转债基础资料2026-12-31新增)。
+
+**海外标的按需扩展下载（yfinance）**
+
+使用yfinance免费获取选定标的K线，无需API Key：
+
+```bash
+uv run python scripts/download_extension.py --market us --symbol AAPL.US --start-date 2020-01-01
+uv run python scripts/download_extension.py --market hk --symbol 0700.HK --start-date 2020-01-01
+uv run python scripts/download_extension.py --market tw --symbol 2330.TW --start-date 2020-01-01
+uv run python scripts/download_extension.py --market de --symbol SAP.DE --start-date 2020-01-01
+```
+
+美股代码格式为`AAPL.US`，独立扩展包保存到`data/extensions/us/AAPL.US/1d/`。海外ETF需传入`--asset-type etf`。旧`download_us.py`及海外DuckDB资料保留供研究核验，不作为默认Desk交付入口。扩展包当前仅声明K线接口，未知成交额保持空值；详见[数据分类说明](DATA_ASSET_SCOPE.md)。
 
 **TDX 官方历史数据包**
 
@@ -181,9 +213,6 @@ uv run python scripts/download_tdx_day.py --file hsjday.zip
 # 导出 A股 → data/export/cn/
 uv run python scripts/export_parquet.py
 
-# 导出美股 → data/export/us/
-uv run python scripts/export_parquet.py --market us
-
 # 自定义输出目录
 uv run python scripts/export_parquet.py --market cn --output /custom/path
 ```
@@ -193,7 +222,6 @@ uv run python scripts/export_parquet.py --market cn --output /custom/path
 ```bash
 # 复制导出数据到 SimTradeLab 数据目录
 rsync -a data/export/cn/ /path/to/SimTradeLab/data/cn/
-rsync -a data/export/us/ /path/to/SimTradeLab/data/us/
 ```
 
 ## 完整快照与增量包
@@ -206,7 +234,7 @@ rsync -a data/export/us/ /path/to/SimTradeLab/data/us/
 uv run python scripts/export_parquet.py --delta --base-version 2026-06-20 --target-version 2026-06-22
 ```
 
-美股历史范围发生变化时，旧基线不能直接合并增量，需重新安装完整包。同日修复后的完整包通过 `manifest.json` 的 `history_id` 区分；生成下一增量时传入 `--market us --base-history-id <已安装包的history_id>`。每个增量也提供新的 `history_id`，供后续增量使用。只有日期版本的旧调用在范围存在歧义时会安全拒绝。
+默认导出CLI的完整包、增量包仅支持境内股票。美股等海外标的通过扩展入口刷新，按日期合并已有历史；旧海外完整/增量实现保留供研究核验，清单标记扩展类别，不作为默认Desk下载包。
 
 GitHub Releases和本地发布提供完整基线。发布、生产调度与失败恢复见[运维说明](OPERATIONS.md)。字段和目录结构见[Parquet格式](PTRADE_PARQUET_FORMAT.md)。
 

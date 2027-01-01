@@ -139,6 +139,43 @@ class EastMoneyFetcher(BaseFetcher):
 
     # -- secid conversion --
 
+    def fetch_convertible_bonds(self) -> pd.DataFrame:
+        """Complete current source catalogue, including delisted and upcoming bonds."""
+        frame = self._make_request(self._fetch_convertible_bonds)
+        return pd.DataFrame() if frame is None else frame
+
+    def _fetch_convertible_bonds(self) -> pd.DataFrame:
+        from simtradedata.fetchers.convertible_bonds import CB_QUOTE_COLUMNS, CB_URL, parse_convertible_bonds
+
+        params = {'reportName': 'RPT_BOND_CB_LIST', 'columns': 'ALL', 'pageSize': 500,
+                  'sortColumns': 'SECURITY_CODE', 'sortTypes': 1, 'quoteColumns': CB_QUOTE_COLUMNS,
+                  'source': 'WEB', 'client': 'WEB', 'filter': '(TRADE_MARKET in ("CNSESH","CNSESZ"))'}
+        records, pages, expected = [], 1, None
+        page = 1
+        while page <= pages:
+            payload = self._get(CB_URL, {**params, 'pageNumber': page})
+            result = payload.get('result')
+            if payload.get('success') is not True or payload.get('code') != 0 or not isinstance(result, dict):
+                raise ValueError('Invalid convertible bond catalogue response')
+            if not isinstance(result.get('pages'), int) or not isinstance(result.get('count'), int):
+                raise ValueError('Convertible bond catalogue lacks pagination totals')
+            if page == 1:
+                pages, expected = result['pages'], result['count']
+                if expected <= 0 or pages != (expected + 499) // 500:
+                    raise ValueError('Invalid convertible bond catalogue pagination')
+            elif result['pages'] != pages or result['count'] != expected:
+                raise ValueError('Convertible bond catalogue changed during pagination')
+            batch = result.get('data')
+            if not isinstance(batch, list) or len(batch) != min(500, expected - len(records)):
+                raise ValueError('Incomplete convertible bond catalogue page')
+            records.extend(batch)
+            page += 1
+        frame = parse_convertible_bonds(records, pd.Timestamp.now(tz='UTC'), params)
+        frame.attrs['expected_rows'] = expected
+        frame.attrs['observed_at'] = frame.observed_at.iloc[0].isoformat()
+        frame.attrs['historical_universe_verified'] = False
+        return frame
+
     @staticmethod
     def to_secid(ptrade_code: str) -> str:
         """Convert PTrade code to EastMoney secid format.

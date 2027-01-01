@@ -32,7 +32,7 @@ from simtradedata.utils.directory_publication import directory_publication, reco
 from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.utils.paths import DUCKDB_PATH, safe_rmtree
 from simtradedata.validators.data_validator import DataQualityError, validate_before_write
-from simtradedata.web.daily_categories import ETF_SYMBOL_PATTERN, NON_TRADING_ETF_CODES, is_exchange_etf
+from simtradedata.web.daily_categories import ETF_SYMBOL_PATTERN, is_exchange_etf
 
 logger = logging.getLogger(__name__)
 
@@ -286,6 +286,7 @@ class DuckDBWriter:
         "money_flow", "lhb", "margin_trading",
         "data_change_log", "version_info", "fundamentals_progress",
         "sampled_dates",
+        "convertible_bonds",
     })
 
     @staticmethod
@@ -425,6 +426,16 @@ class DuckDBWriter:
             )
         """)
         self._migrate_stock_metadata()
+
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS convertible_bonds (
+            bond_code VARCHAR NOT NULL, observed_at TIMESTAMPTZ NOT NULL,
+            bond_name VARCHAR, stock_code VARCHAR, stock_name VARCHAR,
+            list_date VARCHAR, de_listed_date VARCHAR, convert_date VARCHAR, maturity_date VARCHAR,
+            premium_rate DOUBLE, convert_price DOUBLE, convert_value DOUBLE,
+            source VARCHAR NOT NULL, source_params VARCHAR NOT NULL,
+            raw_record VARCHAR NOT NULL, raw_sha256 VARCHAR NOT NULL,
+            PRIMARY KEY(bond_code, observed_at)
+        )""")
 
         self.conn.execute("CREATE SEQUENCE IF NOT EXISTS metadata_version_seq")
         self.conn.execute("""
@@ -1288,6 +1299,29 @@ class DuckDBWriter:
         logger.info(f"Wrote {len(df)} stock metadata records")
         return len(df)
 
+    def write_convertible_bonds(self, df: pd.DataFrame) -> int:
+        """Append actual observation snapshots; never replace earlier conversion terms."""
+        from simtradedata.fetchers.convertible_bonds import CB_COLUMNS
+
+        if df.empty:
+            return 0
+        if not set(CB_COLUMNS) <= set(df):
+            raise ValueError("Convertible bond snapshot lacks required columns")
+        rows = df[CB_COLUMNS].copy()
+        observed = pd.to_datetime(rows['observed_at'], errors='raise')
+        if observed.dt.tz is None or observed.isna().any() or observed.nunique() != 1:
+            raise ValueError("Convertible bond snapshot must have one timezone-aware observation time")
+        if rows.bond_code.duplicated().any():
+            raise ValueError("Convertible bond snapshot contains duplicate securities")
+        self.conn.register('convertible_bond_rows', rows)
+        try:
+            fields = ','.join(CB_COLUMNS)
+            self.conn.execute(f"""INSERT INTO convertible_bonds ({fields})
+                SELECT {fields} FROM convertible_bond_rows ON CONFLICT DO NOTHING""")
+        finally:
+            self.conn.unregister('convertible_bond_rows')
+        return len(rows)
+
     def write_index_constituents(
         self, date: str, index_code: str, symbols: List[str]
     ) -> None:
@@ -1828,9 +1862,6 @@ class DuckDBWriter:
             if progress_callback:
                 progress_callback('metadata', 5)
 
-            if market == "cn":
-                from simtradedata.etf_research import export as export_etf_research
-                export_etf_research(self.db_path.parent, output_path)
             self._write_manifest(output_path, market=market)
             if market == "us":
                 manifest_path = output_path / "manifest.json"
@@ -2042,13 +2073,19 @@ class DuckDBWriter:
         """, [base_version]).fetchall()]
 
     def _cn_stock_filter_sql(self, symbol_expr: str = "symbol") -> str:
-        """Export stocks and exchange ETFs through the shared security layout."""
-        excluded = ','.join(f"'{symbol}'" for symbol in NON_TRADING_ETF_CODES)
-        return f"({cn_stock_filter_sql(symbol_expr)} OR (regexp_full_match({symbol_expr}, '{ETF_SYMBOL_PATTERN}') AND {symbol_expr} NOT IN ({excluded})))"
+        """Default Desk packages contain stocks; ETFs are on-demand extensions."""
+        return f"({cn_stock_filter_sql(symbol_expr)} AND NOT regexp_full_match({symbol_expr}, '(1[56][0-9]{{4}}\\.SZ|5[0-9]{{5}}\\.SS)'))"
+
+    def _market_security_filter_sql(self, market: str, symbol_expr: str) -> str:
+        if market == "cn":
+            return self._cn_stock_filter_sql(symbol_expr)
+        return f"NOT EXISTS (SELECT 1 FROM stock_metadata fund WHERE fund.symbol={symbol_expr} AND lower(fund.security_type)='etf')"
+
+    def _stock_status_symbols_sql(self, market: str) -> str:
+        condition = self._market_security_filter_sql(market, 'member.symbol')
+        return f"coalesce((SELECT list(member.symbol) FROM unnest(stock_status.symbols::JSON::VARCHAR[]) member(symbol) WHERE {condition}), []::VARCHAR[])"
 
     def _filter_symbols_for_market(self, symbols, market: str) -> list[str]:
-        if market != "cn":
-            return sorted(symbols)
         symbols = sorted(symbol for symbol in symbols if isinstance(symbol, str))
         if not symbols:
             return []
@@ -2060,7 +2097,7 @@ class DuckDBWriter:
                 SELECT c.symbol
                 FROM _symbol_filter_candidates c
                 LEFT JOIN stock_metadata sm ON sm.symbol = c.symbol
-                WHERE {self._cn_stock_filter_sql('c.symbol')}
+                WHERE {self._market_security_filter_sql(market, 'c.symbol')}
                 ORDER BY c.symbol
                 """
             ).fetchall()]
@@ -2210,7 +2247,7 @@ class DuckDBWriter:
         # Determine changed stock symbols so we only gap-fill those,
         # not all ~5000 stocks. Two sources: change_log (modified) and
         # direct stocks query (new symbols without log entries).
-        cn_cond = self._cn_stock_filter_sql('stocks.symbol') if market == "cn" else ""
+        cn_cond = self._market_security_filter_sql(market, 'stocks.symbol')
         changed_cte, changed_params = self._delta_changed_cte_inner(
             "stocks", base_version, target_version
         )
@@ -2372,7 +2409,7 @@ class DuckDBWriter:
             )
         cn_filter = (
             f"AND {self._cn_stock_filter_sql('fundamentals.symbol')}"
-            if market == "cn" else f"AND {_us_publication_date('fundamentals')} >= fundamentals.date"
+            if market == "cn" else f"AND {_us_publication_date('fundamentals')} >= fundamentals.date AND {self._market_security_filter_sql(market, 'fundamentals.symbol')}"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _delta_fundamentals_export AS
@@ -2422,10 +2459,7 @@ class DuckDBWriter:
         fund_cte, fund_params = self._delta_changed_cte_inner("fundamentals", base_version, target_version)
         changed_cte += " UNION " + fund_cte
         changed_params += fund_params
-        cn_filter = (
-            f"AND {self._cn_stock_filter_sql('v.symbol')}"
-            if market == "cn" else ""
-        )
+        cn_filter = f"AND {self._market_security_filter_sql(market, 'v.symbol')}"
         publication_filter = f"AND {_us_publication_date('f2')} BETWEEN f2.date AND v.date" if market == "us" else ""
         history_filter = _us_history_filter("v.symbol", "v.date") if market == "us" else ""
         quote_filter = _us_history_filter("stocks.symbol", "stocks.date") if market == "us" else ""
@@ -2467,7 +2501,7 @@ class DuckDBWriter:
         market: str = "cn",
     ) -> tuple[int, list[str]]:
 
-        cn_filter = f"AND {self._cn_stock_filter_sql('exrights.symbol')}" if market == "cn" else ""
+        cn_filter = f"AND {self._market_security_filter_sql(market, 'exrights.symbol')}"
         history_filter = _us_history_filter("exrights.symbol", "exrights.date") if market == "us" else ""
         symbols = [r[0] for r in self.conn.execute(f"""
             SELECT DISTINCT symbol FROM (
@@ -2563,7 +2597,7 @@ class DuckDBWriter:
                 base_version,
                 target_version,
                 "strftime(coalesce(TRY_CAST(date AS DATE),try_strptime(date,'%Y%m%d')::DATE),'%Y%m%d') AS date, "
-                "status_type, symbols::JSON::VARCHAR[] AS symbols",
+                f"status_type, {self._stock_status_symbols_sql(market)} AS symbols",
                 full=True,
             )
             if status_rows:
@@ -2713,11 +2747,7 @@ class DuckDBWriter:
         import time
         t0 = time.time()
 
-        market_filter = (
-            f"WHERE {self._cn_stock_filter_sql('e.symbol')}"
-            if market == "cn"
-            else "WHERE TRUE " + (_us_history_filter("e.symbol", "e.date") if market == "us" else "")
-        )
+        market_filter = f"WHERE {self._market_security_filter_sql(market, 'e.symbol')} " + (_us_history_filter("e.symbol", "e.date") if market == "us" else "")
         df_all = self.conn.execute(f"""
             SELECT e.symbol, e.date::TIMESTAMP_NS AS date,
                    allotted_ps, rationed_ps, rationed_px, bonus_ps, dividend,
@@ -2749,7 +2779,7 @@ class DuckDBWriter:
         market_filter = (
             f"WHERE {self._cn_stock_filter_sql('f.symbol')}"
             if market == "cn"
-            else f"WHERE {_us_publication_date('f')} >= f.date"
+            else f"WHERE {_us_publication_date('f')} >= f.date AND {self._market_security_filter_sql(market, 'f.symbol')}"
         )
         self.conn.execute(f"""
             CREATE OR REPLACE TEMP TABLE _fundamentals_export AS
@@ -2796,11 +2826,7 @@ class DuckDBWriter:
         import time
         t0 = time.time()
 
-        market_filter = (
-            f"WHERE {self._cn_stock_filter_sql('v.symbol')}"
-            if market == "cn"
-            else ""
-        )
+        market_filter = f"WHERE {self._market_security_filter_sql(market, 'v.symbol')}"
 
         symbols = [r[0] for r in self.conn.execute(
             f"SELECT DISTINCT v.symbol FROM valuation v {market_filter} ORDER BY v.symbol"
@@ -2861,10 +2887,7 @@ class DuckDBWriter:
         import time
         t0 = time.time()
 
-        market_filter = (
-            f"WHERE {self._cn_stock_filter_sql('s0.symbol')}"
-            if market == "cn" else ""
-        )
+        market_filter = f"WHERE {self._market_security_filter_sql(market, 's0.symbol')}"
         symbols = [r[0] for r in self.conn.execute(
             f"SELECT DISTINCT s0.symbol FROM stocks s0 "
             f"{market_filter} ORDER BY s0.symbol"
@@ -3041,7 +3064,7 @@ class DuckDBWriter:
                 FROM (SELECT symbol,MIN(date) AS first_date,MAX(date) AS last_date
                       FROM stocks GROUP BY symbol) s0
                 WHERE {self._cn_stock_filter_sql('s0.symbol')}""").fetchone()
-        predicate = "WHERE TRUE"
+        predicate = f"WHERE {self._market_security_filter_sql(market, 's0.symbol')}"
         if market == "us":
             predicate += " " + _us_history_filter("s0.symbol", "s0.date")
         return self.conn.execute(f"""SELECT MIN(s0.date),MAX(s0.date),COUNT(DISTINCT s0.symbol)
@@ -3077,18 +3100,24 @@ class DuckDBWriter:
         self._ensure_stock_metadata_from_pool()
 
         # stock_metadata.parquet
-        count = self.conn.execute("SELECT COUNT(*) FROM stock_metadata").fetchone()[0]
+        metadata_filter = self._market_security_filter_sql(market, 'm.symbol')
+        count = self.conn.execute(f"SELECT COUNT(*) FROM stock_metadata m WHERE {metadata_filter}").fetchone()[0]
         if count > 0:
             self.conn.execute(f"""
-                COPY stock_metadata TO '{output_dir / "stock_metadata.parquet"}'
+                COPY (SELECT * FROM stock_metadata m WHERE {metadata_filter}) TO '{output_dir / "stock_metadata.parquet"}'
                 (FORMAT PARQUET, CODEC 'ZSTD')
             """)
 
         if self.conn.execute("SELECT COUNT(*) FROM metadata_versions").fetchone()[0]:
             self.conn.execute(f"""
-                COPY (SELECT * FROM metadata_versions ORDER BY version_id)
+                COPY (SELECT * FROM metadata_versions WHERE kind!='stock_metadata' OR record_key IN
+                    (SELECT m.symbol FROM stock_metadata m WHERE {metadata_filter}) ORDER BY version_id)
                 TO '{output_dir / "metadata_versions.parquet"}' (FORMAT PARQUET, CODEC 'ZSTD')
             """)
+
+        if market == "cn" and self.conn.execute("SELECT COUNT(*) FROM convertible_bonds").fetchone()[0]:
+            self.conn.execute(f"""COPY (SELECT * FROM convertible_bonds ORDER BY observed_at,bond_code)
+                TO '{output_dir / "convertible_bonds.parquet"}' (FORMAT PARQUET, CODEC 'ZSTD')""")
 
         # Merge local histories, preferring stock-table bars for overlapping dates.
         benchmark_query = self._benchmark_export_query()
@@ -3141,7 +3170,7 @@ class DuckDBWriter:
             self.conn.execute(f"""
                 COPY (
                     SELECT strftime(coalesce(TRY_CAST(date AS DATE),try_strptime(date,'%Y%m%d')::DATE),'%Y%m%d') AS date,
-                           status_type, symbols::JSON::VARCHAR[] AS symbols
+                           status_type, {self._stock_status_symbols_sql(market)} AS symbols
                     FROM stock_status
                 ) TO '{output_dir / "stock_status.parquet"}'
                 (FORMAT PARQUET, CODEC 'ZSTD')
@@ -3176,6 +3205,9 @@ class DuckDBWriter:
             "mode": "full",
             "version": end_date,
             "market": market.upper(),
+            "data_category": "ptrade" if market == "cn" else "extension",
+            "asset_scope": "stocks",
+            "extensions_included": False,
             "date_range": {
                 "start": start_date,
                 "end": end_date,
@@ -3220,6 +3252,9 @@ class DuckDBWriter:
             "schema_version": 1,
             "market": market.upper(),
             "mode": "delta",
+            "data_category": "ptrade" if market == "cn" else "extension",
+            "asset_scope": "stocks",
+            "extensions_included": False,
             "base_version": base_version,
             "target_version": target_version,
             "version": target_version,

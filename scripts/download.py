@@ -94,7 +94,7 @@ def run_tdx_import(source_path: str, db_path: str = DEFAULT_DB_PATH) -> bool:
             print(f"Error: TDX source not found: {source_path}")
             return False
 
-        importer = TdxDayImporter(db_path=db_path)
+        importer = TdxDayImporter(db_path=db_path, stocks_only=True)
         try:
             stats = importer.import_from_source(path)
 
@@ -152,7 +152,7 @@ def run_tdx_download_and_import(db_path: str = DEFAULT_DB_PATH) -> bool:
 
         # Import
         print("\nImporting data...")
-        importer = TdxDayImporter(db_path=db_path)
+        importer = TdxDayImporter(db_path=db_path, stocks_only=True)
         try:
             stats = importer.import_from_source(zip_path)
             print(f"  Files processed: {stats['files_processed']}")
@@ -379,7 +379,7 @@ Examples:
     )
     parser.add_argument("--skip-etf-research", action="store_true", help="Skip ETF NAV/shares/index/FX supplementary update")
     parser.add_argument("--etf-symbols", help="Comma-separated ETFs; default existing local ETF universe")
-    parser.add_argument("--etf-start-date", default="2013-01-01", help="H10 FX archive start; other supplements retain full source history")
+    parser.add_argument("--etf-start-date", default="2013-01-01", help="H10 archives, VIX and US Treasury yields start; other supplements retain source history")
     parser.add_argument("--etf-end-date", help="Default most recent completed China session")
     parser.add_argument("--refresh-etf-research", action="store_true", help="Refresh variable ETF supplementary sources")
     parser.add_argument(
@@ -432,7 +432,7 @@ Examples:
         print_data_status()
         return
 
-    if args.source in {"all", "etf"} and not args.skip_etf_research:
+    if ((args.source == "etf" or (args.source == "all" and args.etf_symbols is not None)) and not args.skip_etf_research) or args.etf_start_date != "2013-01-01" or args.etf_end_date is not None:
         from simtradedata.etf_research import date_range, parse_symbols
         try:
             args.etf_start_date, _ = date_range(args.etf_start_date, args.etf_end_date)
@@ -486,7 +486,7 @@ Examples:
         if not run_baostock_download(valuation_only=not args.baostock_full):
             baostock_failed = True
 
-    if args.source in ["etf", "all"] and not args.skip_etf_research:
+    if (args.source == "etf" or (args.source == "all" and args.etf_symbols is not None)) and not args.skip_etf_research:
         if not run_etf_research(args):
             if args.source == "etf":
                 success = False
@@ -534,7 +534,7 @@ Examples:
         scopes.append({'dataset':'fundamentals','start_date':'2015-01-01','financial_dir':args.download_dir})
     if args.source in {'all','mootdx'}:
         scopes.extend([{'dataset':'exrights','start_date':'2015-01-01'}, {'dataset':'benchmark','start_date':'2015-01-01'}])
-    if args.source in {'all','etf'} and not args.skip_etf_research:
+    if (args.source == "etf" or (args.source == "all" and args.etf_symbols is not None)) and not args.skip_etf_research:
         scopes.append({'dataset':'etf_research','start_date':args.etf_start_date,
                        'end_date':args.etf_end_date, 'symbols':parse_symbols(args.etf_symbols)})
     if args.source in {'tdx','all','mootdx','baostock'}:

@@ -15,7 +15,7 @@ def main(argv=None):
     parser.add_argument(
         "--symbols", help="逗号分隔ETF代码；默认已有ETF池，池为空时更新四只核心ETF"
     )
-    parser.add_argument("--start-date", default="2013-01-01", help="H10汇率归档起始范围；其他资料沿用各来源请求范围")
+    parser.add_argument("--start-date", default="2013-01-01", help="H10归档、VIX和美国国债收益率起始日期；其他资料沿用来源范围")
     parser.add_argument("--restore-dataset", help="恢复清单中的数据集，例如 nav/513100.SS；仅恢复，不下载")
     parser.add_argument("--restore-file", type=Path, help="与当前清单哈希一致的Parquet备份")
     parser.add_argument(

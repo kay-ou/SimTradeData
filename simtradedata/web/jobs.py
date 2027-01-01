@@ -26,8 +26,8 @@ def now():
 
 def summary(coverage):
     return [{"key": row["key"], "records": row["records"], "securities": row["securities"],
-             "missing_dates": len(row["missing_dates"]), "null_fields": row["null_fields"],
-             **({"categories": [{**category, "missing_dates": len(category["missing_dates"])} for category in row["categories"]]} if "categories" in row else {})}
+             "missing_dates": None if row["missing_dates"] is None else len(row["missing_dates"]), "null_fields": row["null_fields"],
+             **({"categories": [{**category, "missing_dates": None if category["missing_dates"] is None else len(category["missing_dates"])} for category in row["categories"]]} if "categories" in row else {})}
             for row in coverage["datasets"]]
 
 
@@ -81,38 +81,13 @@ class JobManager:
             return data
 
     def _include_etfs(self, request, result, start=None):
-        if request.get("market", "cn") != "cn":
+        from simtradedata.web.daily_categories import is_exchange_etf
+        if (request.get("market", "cn") != "cn" or request["dataset"] != "daily"
+                or request["mode"] != "auto" or not any(is_exchange_etf(symbol) for symbol in request['symbols'])):
             return result
-        if self.etf_catalogue is not None and request["dataset"] == "daily" and request["mode"] == "auto":
-            from simtradedata.etf_research import pending
-            selected = request["symbols"] or None
-            if pending(self.data_dir, start or request["start_date"], request["end_date"], selected):
-                result.update(work_pending=True, status='ready')
-        if self.etf_catalogue is None or request["dataset"] != "daily" or request["symbols"] or request["mode"] != "auto":
-            return result
-        catalogue = self.etf_catalogue.get()
-        if catalogue['running'] or catalogue['error'] or catalogue['warnings']:
-            if start is not None:
-                request['start_date'] = start
-            result.update(work_pending=True, daily_work_pending=True, status='ready', checking_etfs=catalogue['running'])
-            return result
-        from simtradedata.web.etf_catalogue import daily_etf_gaps
-        import duckdb
-        database = self.data_dir / 'cn.duckdb'
-        if not database.exists():
-            return result
-        candidates = [row['symbol'] for row in catalogue['etfs'] if row.get('local_daily') or row.get('listing_info', {}).get('state') not in {'pre_listing','not_established'}]
-        from simtradedata.web.completeness import calendar_covers
-        if candidates and not calendar_covers(self.data_dir, request['start_date'], request['end_date']):
-            result.update(work_pending=True, daily_work_pending=True, status='ready', needs_calendar=True)
-            return result
-        with duckdb.connect(str(database), read_only=True) as conn:
-            gaps = daily_etf_gaps(conn, candidates, start or request['start_date'], request['end_date'])
-        if gaps:
-            result.update(work_pending=True, daily_work_pending=True, status='ready')
-            result.setdefault('update_summary', {})['pending_etfs'] = len(gaps)
-            if start is not None:
-                request['start_date'] = min(request['start_date'], min(first for first, _ in gaps.values()))
+        from simtradedata.etf_research import pending
+        if pending(self.data_dir, start or request['start_date'], request['end_date'], request['symbols']):
+            result.update(work_pending=True, status='ready')
         return result
 
     def preview(self, request):
@@ -160,8 +135,8 @@ class JobManager:
             return self._launch(plan)
 
     def start_export(self, body):
-        if not isinstance(body, dict) or set(body) != {'market'} or body['market'] not in {'cn', 'us', 'hk', 'tw', 'de'}:
-            raise ValueError('请选择支持的导出市场')
+        if not isinstance(body, dict) or set(body) != {'market'} or body['market'] != 'cn':
+            raise ValueError('默认Desk数据包仅支持境内股票；海外标的使用按需扩展下载')
         plan = {'request': {'dataset': 'export', 'mode': 'full', 'market': body['market'],
                            'start_date': '1990-01-01', 'end_date': datetime.now().date().isoformat(), 'symbols': []},
                 'before': {'datasets': []}, 'unit_count': 7}

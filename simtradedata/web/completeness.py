@@ -115,10 +115,11 @@ def daily_pending(data_dir, request, coverage, gap=None):
 def daily_database_pending(data_dir, request, coverage, gap=None):
     """Fast DB-only check; does not assert source-level per-security completeness."""
     item = next(row for row in coverage['datasets'] if row['key'] == 'daily')
+    selected = item if request['symbols'] else next((row for row in item.get('categories', []) if row['key'] == 'stock_daily'), item)
     database = data_dir / 'cn.duckdb'
-    if not item['records'] or not database.exists():
+    if not selected['records'] or not database.exists():
         return bool(coverage['calendar_dates']) or not calendar_covers(data_dir, request['start_date'], request['end_date'])
-    missing = list(item['missing_dates'])
+    missing = list(selected['missing_dates'])
     target = date.fromisoformat(request['end_date'])
     while target.weekday() >= 5:
         target -= timedelta(days=1)
@@ -135,6 +136,10 @@ def daily_database_pending(data_dir, request, coverage, gap=None):
         if request['symbols']:
             where += ' AND s.symbol IN (' + ','.join('?' for _ in request['symbols']) + ')'
             params.extend(request['symbols'])
+        else:
+            from simtradedata.web.daily_categories import STOCK_SYMBOL_PATTERN
+            where += ' AND regexp_full_match(s.symbol, ?)'
+            params.append(STOCK_SYMBOL_PATTERN)
         quality = daily_quality_condition(conn)
         invalid = conn.execute(f'SELECT COUNT(*) FILTER (WHERE {quality}), MIN(CASE WHEN {quality} THEN s.date END), MAX(CASE WHEN {quality} THEN s.date END), COUNT(*) FILTER (WHERE NOT ({quality})) FROM stocks s WHERE {where} AND ({INVALID_DAILY})', params).fetchone()
     item['invalid_records'] = invalid[0]
@@ -143,8 +148,8 @@ def daily_database_pending(data_dir, request, coverage, gap=None):
     item['invalid_end_date'] = str(invalid[2]) if invalid[2] else None
     # Field quality is a separate diagnostic; the current source may omit these rows.
     # Do not turn it into an endless automatic download request.
-    if item['last_date'] < target.isoformat():
-        missing.extend([(date.fromisoformat(item['last_date']) + timedelta(days=1)).isoformat(), target.isoformat()])
+    if selected['last_date'] < target.isoformat():
+        missing.extend([(date.fromisoformat(selected['last_date']) + timedelta(days=1)).isoformat(), target.isoformat()])
     if missing and gap is not None:
         gap.update(start_date=min(missing), end_date=max(missing))
     return bool(missing)

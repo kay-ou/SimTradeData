@@ -10,7 +10,7 @@ import zipfile
 import zlib
 
 from simtradedata.fetchers.tdx_daily_package import fetch_daily_package
-from simtradedata.web.daily_categories import STOCK_SYMBOL_PATTERN, is_exchange_etf
+from simtradedata.web.daily_categories import STOCK_SYMBOL_PATTERN
 from simtradedata.writers.duckdb_writer import DuckDBWriter
 
 
@@ -36,7 +36,7 @@ def prefill_sessions(data_dir, plan, cache_end, timings):
                 finally:
                     timings['incremental_request'] += time.perf_counter() - started
                 selected = frame['symbol'].str.endswith(('.SS','.SZ')) & (
-                    frame['symbol'].str.fullmatch(STOCK_SYMBOL_PATTERN) | frame['symbol'].map(is_exchange_etf) | (frame['symbol'] == '000300.SS'))
+                    frame['symbol'].str.fullmatch(STOCK_SYMBOL_PATTERN) | (frame['symbol'] == '000300.SS'))
                 frame = frame[selected & (frame['volume'] > 0) & (frame['money'] > 0)].copy()
                 values = frame[['open','high','low','close','preclose','volume','money']]
                 if frame.empty or not np.isfinite(values).all().all() or (values[['open','high','low','close']] <= 0).any().any():

@@ -38,8 +38,8 @@ test('one smart button fills gaps from cache and verifies the result', async ({ 
   await expect(page.locator('.task-status')).toHaveText('已完成', { timeout: 30000 });
   const priceComparison = page.locator('.comparison').filter({ hasText: '股票日线记录' });
   await expect(priceComparison).toContainText('1 → 3');
-  await expect(priceComparison).toContainText('0 → 9');
-  await expect(page.getByRole('group', { name: 'ETF补充资料更新结果' })).toContainText('失败 0 个单元');
+  await expect(priceComparison).toContainText('0 → 0');
+  await expect(page.getByRole('group', { name: 'ETF补充资料更新结果' })).toHaveCount(0);
   await expect(page.getByRole('group', { name: '财务自动更新结果' })).toContainText('写入 / 刷新 1 条');
   await expect(page.getByRole('group', { name: '财务自动更新结果' })).toContainText('失败 0 个季度');
   await expect(page.getByRole('button', { name: '已是最新' })).toBeDisabled();
@@ -259,10 +259,10 @@ test('ETF catalogue searches and selects multiple Shenzhen history funds without
   await page.screenshot({path:'/tmp/simtrade-etf-selector-mobile.png',fullPage:true});
 });
 
-test('Shanghai ETF is selectable for normal price backtests', async ({ page }) => {
+test('Shanghai ETF is selectable for explicit historical checks', async ({ page }) => {
   await page.goto('/');
   await page.getByText('高级选项：手动日期、指定证券、强制刷新', {exact:true}).click();
-  await page.getByText('只更新指定ETF（可选；默认自动更新全部股票与ETF）', {exact:true}).click();
+  await page.getByText('指定ETF历史核验（默认只更新股票）', {exact:true}).click();
   const picker = page.getByLabel('ETF选择器');
   await expect(picker).toContainText('目录 3 只');
   await picker.getByLabel('搜索ETF').fill('510300');
@@ -284,7 +284,7 @@ test('catalogue failure is visible and does not silently select 159919', async (
   await expect(page.getByLabel('ETF选择器').getByRole('checkbox')).toHaveCount(0);
 });
 
-test('default daily flow clearly updates stocks and ETFs together', async ({ page }) => {
+test('default daily flow clearly uses the domestic stock scope', async ({ page }) => {
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   const ready = {request: {dataset:'daily',mode:'auto',start_date:'2015-01-01',end_date:'2026-11-20',symbols:[]},work_pending:true,existing_records:100,cached_files:1,initialized:true,scope_start:'2015-01-01',scope_end:'2026-11-20',update_summary:{quality_issues:0}};
@@ -305,7 +305,7 @@ test('default daily flow clearly updates stocks and ETFs together', async ({ pag
   });
   await page.goto('/');
   await expect(page.getByRole('heading',{name:'股票与ETF行情',exact:true})).toBeVisible();
-  await expect(page.getByText('更新范围：全部股票和ETF',{exact:true})).toBeVisible();
+  await expect(page.getByText('更新范围：全部境内股票',{exact:true})).toBeVisible();
   await expect(page.getByLabel('搜索ETF')).not.toBeVisible();
   await expect(page.getByLabel('开始日期')).not.toBeVisible();
   await expect(page.getByLabel('更新方式')).not.toBeVisible();
@@ -354,7 +354,7 @@ test('stocks and ETFs have separate visible saved-data statistics', async ({page
   await expect(statistics.getByRole('heading',{name:'股票行情',exact:true})).toBeVisible();
   await expect(statistics.getByRole('heading',{name:'ETF行情',exact:true})).toBeVisible();
   await expect(statistics.locator('article').first()).toContainText('1 只 · 4 条日线');
-  await expect(statistics.locator('article').nth(1)).toContainText('3 只 · 9 条日线');
+  await expect(statistics.locator('article').nth(1)).toContainText('0 只 · 0 条日线');
   await page.getByRole('button',{name:'查看本地数据详情',exact:true}).click();
   const table = page.locator('tbody');
   await expect(table.getByText('股票日线',{exact:true})).toBeVisible();
@@ -370,7 +370,7 @@ test('ETF and manual-date checkboxes stay compact and aligned on desktop and mob
   page.on('pageerror',error => errors.push(error.message));
   await page.goto('/');
   await page.getByText('高级选项：手动日期、指定证券、强制刷新',{exact:true}).click();
-  await page.getByText('只更新指定ETF（可选；默认自动更新全部股票与ETF）',{exact:true}).click();
+  await page.getByText('指定ETF历史核验（默认只更新股票）',{exact:true}).click();
   const picker = page.getByLabel('ETF选择器');
   await expect(picker).toContainText('目录 3 只');
   const etf = picker.getByRole('checkbox',{name:/510300.SS/});

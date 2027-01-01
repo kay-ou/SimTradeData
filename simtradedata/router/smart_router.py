@@ -189,7 +189,7 @@ class SmartRouter:
         def fetch_from(fetcher, source_name):
             if source_name == "mootdx":
                 df = fetcher.fetch_daily_data(symbol, start_date, end_date)
-            elif source_name == "eastmoney":
+            elif source_name in {"eastmoney", "tencent"}:
                 df = fetcher.fetch_daily_bars(symbol, start_date, end_date)
             elif source_name == "baostock":
                 df = fetcher.fetch_unified_daily_data(
@@ -206,7 +206,11 @@ class SmartRouter:
                 return pd.DataFrame()
             # Normalize to standard OHLCV columns
             available = [c for c in standard_cols if c in df.columns]
-            return df[available]
+            result = df[available].copy()
+            if source_name == "eastmoney" and "volume" in result:
+                result["volume"] = pd.to_numeric(result["volume"]) * 100
+            result.attrs["source"] = source_name
+            return result
 
         return self._try_fetch("daily_bars", fetch_from, symbol=symbol)
 
@@ -225,6 +229,23 @@ class SmartRouter:
             return fetcher.fetch_money_flow(symbol, start_date, end_date)
 
         return self._try_fetch("money_flow", fetch_from, symbol=symbol)
+
+    def get_convertible_bonds(self):
+        """Current source catalogue and observation evidence, including lifecycle dates."""
+        return self._try_fetch("convertible_bonds", lambda fetcher, _: fetcher.fetch_convertible_bonds(), market="cn")
+
+    def get_cb_info(self):
+        """Confirmed PTrade field subset; no inferred conversion ratio or past terms."""
+        from simtradedata.fetchers.convertible_bonds import CB_INFO_FIELDS
+
+        frame = self.get_convertible_bonds()
+        if frame.empty:
+            return frame
+        today = frame.observed_at.iloc[0].tz_convert('Asia/Shanghai').strftime('%Y%m%d')
+        current = ((frame.list_date <= today)
+                   & (frame.de_listed_date.isna() | (frame.de_listed_date > today))
+                   & (frame.maturity_date.isna() | (frame.maturity_date >= today)))
+        return frame.loc[current, CB_INFO_FIELDS].copy()
 
     def get_lhb(self, start_date, end_date):
         """Fetch Dragon Tiger Board records."""

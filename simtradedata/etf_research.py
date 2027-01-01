@@ -24,7 +24,7 @@ from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.web.daily_categories import is_exchange_etf
 
 CORE_ETFS = ["513100.SS", "513500.SS", "518880.SS", "510300.SS"]
-REFERENCE_UNITS = ["nasdaq100", "sp500", "csi300", "au9999", "usd_cny"]
+REFERENCE_UNITS = ["nasdaq100", "sp500", "csi300", "au9999", "usd_cny", "vix", "us_treasury"]
 
 
 def _parser_hash():
@@ -84,13 +84,16 @@ def _response(url, post, headers):
     return response
 
 
-def default_end_date():
+def default_end_date(through=None):
     current = pd.Timestamp.now(tz="Asia/Shanghai")
+    if through is not None:
+        requested = pd.Timestamp(through).normalize().tz_localize("Asia/Shanghai") + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        current = min(current, requested)
     import exchange_calendars as xc
     calendar = xc.get_calendar("XSHG")
     day = current.date()
     if not calendar.first_session.date() <= day <= calendar.last_session.date():
-        raise ValueError("Shanghai exchange calendar does not cover the current date")
+        raise ValueError("Shanghai exchange calendar does not cover the requested cutoff")
     schedule = calendar.schedule.loc[str(day - pd.Timedelta(days=35)):str(day)]
     completed = schedule[schedule["close"] + pd.Timedelta(minutes=30) <= current]
     if completed.empty:
@@ -107,7 +110,7 @@ def date_range(start, end=None):
         raise ValueError("ETF补充数据日期无效")
     if end_date.date() > pd.Timestamp.now(tz="Asia/Shanghai").date():
         raise ValueError("结束日期不能在未来")
-    cutoff = min(pd.Timestamp(end_date.date()), default_end_date())
+    cutoff = min(pd.Timestamp(end_date.date()), default_end_date(end_date.date()) if end is not None else default_end_date())
     if start_date.date() > cutoff.date():
         raise ValueError("ETF补充数据日期范围无效")
     return start_date.strftime("%Y-%m-%d"), cutoff
@@ -131,7 +134,7 @@ def local_etfs(data_dir, symbols=None, cutoff=None):
         if "stock_metadata" in {row[0] for row in conn.execute("SHOW TABLES").fetchall()}:
             columns = {row[0] for row in conn.execute("DESCRIBE stock_metadata").fetchall()}
             if "de_listed_date" in columns:
-                end = pd.Timestamp(cutoff if cutoff is not None else default_end_date()).date()
+                end = pd.Timestamp(cutoff).date() if cutoff is not None else pd.Timestamp.now(tz="Asia/Shanghai").date()
                 delisted = {row[0] for row in conn.execute(
                     "SELECT symbol FROM stock_metadata WHERE TRY_CAST(de_listed_date AS DATE)<=?", [end]
                 ).fetchall()}
@@ -683,6 +686,30 @@ def _gold(client, cutoff):
     ]
 
 
+def _vix(client, cutoff, start):
+    path = client.fetch(
+        'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv',
+        'vix.csv',
+    )
+    frame = parsers.vix_frame(path.read_text(), start, cutoff)
+    return [('indexes/vix', frame, {'code': 'VIX', 'source': 'Cboe', 'unit': 'index_points',
+             'timezone': 'America/New_York', 'historical_vintages_verified': False},
+             '官方历史日线；逐日公布时间和历史版本未核实，限参考研究，不自动用于交易信号')]
+
+
+def _treasury(client, cutoff, start):
+    path = client.fetch(
+        'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO,DGS2,DGS10',
+        'us_treasury.csv',
+    )
+    frame = parsers.treasury_yield_frame(path.read_text(), start, cutoff)
+    return [('rates/us_treasury', frame, {'source': 'FRED / Federal Reserve H.15',
+             'series': ['DGS3MO', 'DGS2', 'DGS10'], 'rate_unit': 'percent',
+             'spread_unit': 'percentage_points', 'frequency': 'daily',
+             'historical_vintages_verified': False},
+             '国债恒定期限年化收益率，不是债券价格或短期持有收益；缺失值不填补，公布时间和历史版本未核实')]
+
+
 def _fx(client, cutoff, start, emit):
     path = client.fetch(
         "https://www.federalreserve.gov/releases/h10/releaseDates.json",
@@ -807,9 +834,9 @@ def update(
 ):
     data_dir = Path(data_dir)
     root = data_dir / "etf_research"
-    start, cutoff = date_range(start, end)
     if symbols is not None and any(not is_exchange_etf(symbol) for symbol in symbols):
         raise ValueError("ETF补充数据只接受交易所ETF代码")
+    start, cutoff = date_range(start, end)
     selected = local_etfs(data_dir, symbols, cutoff)
     if not selected:
         return {"written": 0, "failed_units": [], "skipped": 0}
@@ -861,6 +888,10 @@ def update(
                     datasets = _csi300(client, cutoff)
                 elif unit == "au9999":
                     datasets = _gold(client, cutoff)
+                elif unit == "vix":
+                    datasets = _vix(client, cutoff, start)
+                elif unit == "us_treasury":
+                    datasets = _treasury(client, cutoff, start)
                 else:
                     fx_start = min(
                         start,

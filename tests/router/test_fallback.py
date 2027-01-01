@@ -79,6 +79,10 @@ def test_default_daily_query_falls_back_from_mootdx_to_baostock(first_result):
         calls.append("eastmoney")
         raise ConnectionError("HTTP source unavailable")
 
+    def tencent(*args):
+        calls.append("tencent")
+        return pd.DataFrame()
+
     def baostock(*args):
         calls.append("baostock")
         return StubFetcherOK().fetch_daily_data(*args)
@@ -87,10 +91,11 @@ def test_default_daily_query_falls_back_from_mootdx_to_baostock(first_result):
     router._fetchers.update({
         "mootdx": SimpleNamespace(fetch_daily_data=mootdx),
         "eastmoney": SimpleNamespace(fetch_daily_bars=eastmoney),
+        "tencent": SimpleNamespace(fetch_daily_bars=tencent),
         "baostock": SimpleNamespace(fetch_unified_daily_data=baostock),
     })
     result = router.get_daily_bars("600000.SS", "2024-01-01", "2024-01-02")
-    assert calls == ["mootdx", "eastmoney", "baostock"]
+    assert calls == ["mootdx", "eastmoney", "tencent", "baostock"]
     assert result.iloc[0]["close"] == 10.5
 
 

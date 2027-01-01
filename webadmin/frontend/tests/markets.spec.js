@@ -7,20 +7,23 @@ async function mockData(page) {
     const query = new URL(route.request().url()).searchParams;
     return route.fulfill({ json: {
       request: { market: query.get('market') || 'cn', dataset: 'daily', mode: 'auto',
-        start_date: '2015-01-01', end_date: '2026-11-20', symbols: [] },
+        start_date: '2015-01-01', end_date: '2026-11-20', symbols: query.get('symbols')?.split(',').filter(Boolean) || [] },
       work_pending: true, scope_start: '2015-01-01', scope_end: '2026-11-20',
       update_summary: { pending_units: 1, quality_issues: 0 },
     } });
   });
   await page.route('**/api/overview?**', route => route.fulfill({ json: {
-    calendar_available: true, datasets: [],
+    calendar_available: true, datasets: new URL(route.request().url()).searchParams.get('market') !== 'cn' ? [{
+      key: 'daily', name: '扩展K线行情', data_category: 'extension', records: 2, securities: 1,
+      first_date: '2026-11-19', last_date: '2026-11-20', missing_dates: null, null_fields: [], absent_fields: [],
+    }] : [],
   } }));
   await page.route('**/api/jobs', route => route.request().method() === 'GET'
     ? route.fulfill({ json: { jobs: [] } }) : route.fallback());
 }
 
 for (const market of ['cn', 'us', 'de', 'tw', 'hk']) {
-  test(`selected ${market} market reaches download and export controls`, async ({ page }) => {
+  test(`selected ${market} market uses its download scope and keeps the default CN export`, async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('simtradedata.language', 'en'));
     await mockData(page);
     let received;
@@ -33,11 +36,20 @@ for (const market of ['cn', 'us', 'de', 'tw', 'hk']) {
       : route.fulfill({ json: { jobs: [] } }));
     await page.goto('/');
     await page.getByLabel('Data market', { exact: true }).selectOption(market);
-    await expect(page.getByLabel('Export market', { exact: true })).toHaveValue(market);
-    await expect(page.getByRole('button', { name: 'Update backtesting data', exact: true })).toBeEnabled();
-    await page.getByRole('button', { name: 'Update backtesting data', exact: true }).click();
+    await expect(page.getByLabel('Export market', { exact: true })).toHaveValue('cn');
+    await expect(page.getByLabel('Export market', { exact: true }).locator('option')).toHaveCount(1);
+    if (market !== 'cn') {
+      await expect(page.getByRole('row', { name: /Extension bars/ })).toContainText('Historical completeness not verified');
+      await expect(page.getByRole('button', { name: 'Specify extension symbols', exact: true })).toBeDisabled();
+      const symbols = { us: 'AAPL.US', hk: '0700.HK', tw: '2330.TW', de: 'SAP.DE' };
+      await page.getByLabel('Security codes', { exact: true }).fill(symbols[market]);
+    }
+    const download = page.getByRole('button', { name: market === 'cn' ? 'Update backtesting data' : 'Update selected securities', exact: true });
+    await expect(download).toBeEnabled();
+    await download.click();
     await expect.poll(() => received && (received.market || 'cn')).toBe(market);
     expect(received.dataset).toBe('daily');
+    expect(received.symbols.length).toBe(market === 'cn' ? 0 : 1);
   });
 }
 
@@ -53,7 +65,7 @@ for (const language of ['zh-TW', 'zh-HK']) {
     await expect(page.locator('html')).toHaveAttribute('lang', language);
     await expect(page.getByRole('heading', { name: '準備回測數據', exact: true })).toBeVisible();
     await expect(page.getByLabel('數據市場', { exact: true })).toHaveValue('tw');
-    await expect(page.getByLabel('導出市場', { exact: true })).toHaveValue('tw');
+    await expect(page.getByLabel('導出市場', { exact: true })).toHaveValue('cn');
     await page.reload();
     await expect(page.getByLabel(languageSelector)).toHaveValue(language);
     await expect(page).toHaveTitle('SimTradeData · 數據管理');

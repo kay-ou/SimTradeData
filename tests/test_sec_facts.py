@@ -1020,14 +1020,13 @@ def test_valuation_asof_never_uses_excluded_quotes(tmp_path, method, retained_qu
         assert not path.exists()
 
 
-def test_full_market_export_preserves_previous_package_on_supplement_failure(tmp_path, monkeypatch):
+def test_default_stock_export_ignores_independent_etf_supplement_failure(tmp_path, monkeypatch):
     from simtradedata import etf_research
     destination = tmp_path / "published"
     destination.mkdir()
     (destination / "manifest.json").write_text("old verified package")
     (destination / "stocks").mkdir()
     (destination / "stocks" / "old.parquet").write_bytes(b"old prices")
-    before = {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()}
     def corrupt(*args):
         raise ValueError("ETF dataset corrupt")
     monkeypatch.setattr(etf_research, "export", corrupt)
@@ -1036,9 +1035,9 @@ def test_full_market_export_preserves_previous_package_on_supplement_failure(tmp
         writer.write_benchmark(pd.DataFrame({"date": pd.to_datetime(["2015-01-01", "2026-06-23"]),
                                            "open": [3000., 4000.], "high": [3010., 4010.],
                                            "low": [2990., 3990.], "close": [3000., 4000.], "volume": [100, 100]}))
-        with pytest.raises(ValueError, match="ETF dataset corrupt"):
-            writer.export_to_parquet(str(destination))
-    assert {p.relative_to(destination): p.read_bytes() for p in destination.rglob("*") if p.is_file()} == before
+        writer.export_to_parquet(str(destination))
+    assert (destination / 'stocks/600000.SS.parquet').exists()
+    assert not (destination / 'etf_research').exists()
 
 
 def test_full_us_export_rejects_scope_mutated_by_progress_callback(tmp_path):

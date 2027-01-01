@@ -298,6 +298,13 @@ def filing_snapshots(payload):
             revenue = revenues.get((start, end))
             equity = instants["equity"].get(end)
             assets = instants["assets"].get(end)
+            amounts = {"net_profit": income, "operating_revenue": revenue,
+                       "total_assets": assets, "total_shareholder_equity": equity,
+                       "total_liability": instants["liabilities"].get(end),
+                       "total_current_assets": instants["current_assets"].get(end),
+                       "total_current_liability": instants["current_liabilities"].get(end),
+                       "total_shares": instants["shares"].get(end)}
+            row.update({field: value for field, value in amounts.items() if value is not None})
             if revenue:
                 row["net_profit_ratio"] = income / revenue * 100
                 gross = gross_profits.get((start, end))

@@ -33,6 +33,7 @@ from simtradedata.config.field_mappings import (  # noqa: E402
 from simtradedata.fetchers.mootdx_unified_fetcher import MootdxUnifiedFetcher  # noqa: E402
 from simtradedata.router import SmartRouter  # noqa: E402
 from simtradedata.utils.process_lock import ProcessLock  # noqa: E402
+from simtradedata.utils.code_utils import is_etf_code  # noqa: E402
 from simtradedata.web.daily_categories import is_exchange_etf  # noqa: E402
 from simtradedata.writers.duckdb_writer import DEFAULT_DB_PATH, DuckDBWriter  # noqa: E402
 
@@ -131,9 +132,16 @@ class MootdxDownloader:
 
             if include_ohlcv and ohlcv_start <= end_date:
                 try:
-                    df = self.unified_fetcher.fetch_daily_data(
-                        symbol, ohlcv_start, end_date
-                    )
+                    try:
+                        df = self.unified_fetcher.fetch_daily_data(
+                            symbol, ohlcv_start, end_date
+                        )
+                    except Exception as error:
+                        logger.warning("Primary OHLCV source failed for %s: %s", symbol, error)
+                        df = pd.DataFrame()
+                    if df.empty:
+                        with SmartRouter(config={"daily_bars": {"cn": ["eastmoney", "tencent", "baostock"]}}) as router:
+                            df = router.get_daily_bars(symbol, ohlcv_start, end_date)
 
                     if not df.empty:
                         # Filter out empty rows (halted stocks return rows with all NaN)
@@ -594,6 +602,7 @@ def download_all_data(
             # Get stock list from mootdx
             print("\nFetching stock list from mootdx...")
             stock_pool = downloader.unified_fetcher.fetch_stock_list()
+            stock_pool = [symbol for symbol in stock_pool if not is_etf_code(symbol)]
             print(f"Total stocks: {len(stock_pool)}")
 
             if not stock_pool and not skip_ohlcv:
@@ -608,7 +617,7 @@ def download_all_data(
                 stored = downloader.writer.conn.execute(
                     "SELECT DISTINCT symbol FROM stocks ORDER BY symbol"
                 ).fetchall()
-                extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored})
+                extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored if not is_etf_code(row[0])})
                 print(f"\nSkipping mootdx OHLCV; refreshing XDXR for {len(extras_stock_pool)} symbols")
             elif global_max_date:
                 # Check if there's any new trading day since global_max_date
@@ -648,7 +657,7 @@ def download_all_data(
                         stored = downloader.writer.conn.execute(
                             "SELECT DISTINCT symbol FROM stocks ORDER BY symbol"
                         ).fetchall()
-                        extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored})
+                        extras_stock_pool = sorted(set(stock_pool) | {row[0] for row in stored if not is_etf_code(row[0])})
                         print(f"\nOHLCV up to date (max_date: {global_max_date}); refreshing XDXR")
 
             if not skip_stock_download:

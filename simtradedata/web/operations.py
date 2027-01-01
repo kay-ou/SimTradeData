@@ -17,6 +17,7 @@ from simtradedata.utils.process_lock import ProcessLock
 from simtradedata.web.plans import build_plan
 from simtradedata.web.cache_state import financial_signature, archive_financial_source, financial_source_due
 from simtradedata.web.completeness import INVALID_DAILY, calendar_covers
+from simtradedata.web.daily_categories import is_exchange_etf
 import logging
 import re
 
@@ -114,7 +115,7 @@ def update_daily(data_dir, plan):
     from scripts.download_tdx_day import DOWNLOAD_URL, download_file, get_remote_file_info, needs_update
     from scripts.import_tdx_day import TdxDayImporter, filename_to_ptrade_code, is_stock_code, iter_day_files_from_zip, parse_tdx_day_file
     from simtradedata.utils.code_utils import is_etf_code
-    from simtradedata.web.daily_categories import is_exchange_etf
+    from simtradedata.web.daily_categories import STOCK_SYMBOL_PATTERN, is_exchange_etf
     from simtradedata.validators.data_validator import MarketDataValidator
 
     started = time.perf_counter()
@@ -172,21 +173,13 @@ def update_daily(data_dir, plan):
                      for name in archive.namelist()
                      if "/lday/" in name.replace("\\", "/") and name.endswith(".day")
                      and is_stock_code(name.replace("\\", "/").split("/")[-1])}
+    if wanted is None:
+        available = {symbol for symbol in available if re.fullmatch(STOCK_SYMBOL_PATTERN, symbol)}
     failures, not_trading = [], []
     etf_candidates = {symbol for symbol in (wanted or available) if is_exchange_etf(symbol)}
-    if wanted is None and request["mode"] != "reparse":
-        from simtradedata.web.etf_catalogue import load_etfs
-        emit(stage="download", message="自动发现沪深ETF，检查历史包遗漏", completed=0, total=None)
-        try:
-            etfs, warnings = timed_call("catalogue_request", load_etfs)
-            etf_candidates.update(row["symbol"] for row in etfs)
-            missing = etf_candidates - available
-            failures.extend({"unit": "ETF目录", "detail": warning.split("：")[0] + "；未核验新增ETF，已有历史保留。", "technical_detail": warning} for warning in warnings)
-        except Exception as error:
-            missing = set()
-            failures.append({"unit": "ETF目录", "detail": str(error)})
-    else:
-        missing = wanted - available if wanted else set()
+    stock_candidates = {symbol for symbol in (wanted or ())
+                        if re.fullmatch(r'(6\d{5}\.SS|(00|30)\d{4}\.SZ)', symbol)}
+    missing = wanted - available if wanted else set()
     if missing and request["mode"] == "reparse":
         raise ValueError("本地历史包未包含这些证券，离线重解析无法获取：" + ", ".join(sorted(missing)))
     total = len(wanted if wanted else available | missing)
@@ -221,7 +214,7 @@ def update_daily(data_dir, plan):
                                            dates=archive_dates.get(symbol))
                 timings["archive_parse"] += time.perf_counter() - parsing
                 yield symbol, frame
-        supplement = missing | etf_candidates if request["mode"] != "reparse" else set()
+        supplement = missing | etf_candidates | stock_candidates if request["mode"] != "reparse" else set()
         if supplement:
             from simtradedata.fetchers.mootdx_fetcher import MootdxFetcher
             from simtradedata.web.etf_catalogue import daily_etf_gaps
@@ -248,15 +241,15 @@ def update_daily(data_dir, plan):
                 else:
                     ranges = {}
                     unverified = missing
-                    failures.extend({"unit": symbol, "detail": "交易日历覆盖不完整，无法确认ETF历史缺口；请先同步交易日历。"}
+                    failures.extend({"unit": symbol, "detail": "交易日历覆盖不完整，无法确认股票或ETF历史缺口；请先同步交易日历。"}
                                     for symbol in sorted(unverified))
-            archived_etfs = etf_candidates & available
+            archived_securities = (etf_candidates | stock_candidates) & available
             if calendar_complete:
-                gap_sets.update(check_gaps(sorted(archived_etfs), request["start_date"], request["end_date"]))
+                gap_sets.update(check_gaps(sorted(archived_securities), request["start_date"], request["end_date"]))
                 ranges.update({symbol: (days[0], days[-1]) for symbol, days in gap_sets.items()})
-                skipped.update(archived_etfs - ranges.keys())
-            elif archived_etfs:
-                failures.append({"unit": "交易日历", "detail": "交易日历覆盖不完整，无法确认ETF历史缺口；请先同步交易日历。"})
+                skipped.update(archived_securities - ranges.keys())
+            elif archived_securities:
+                failures.append({"unit": "交易日历", "detail": "交易日历覆盖不完整，无法确认股票或ETF历史缺口；请先同步交易日历。"})
             skipped.update(missing - ranges.keys() - unverified)
             for symbol in sorted((skipped | unverified) - found):
                 yield symbol, pd.DataFrame()
@@ -276,10 +269,11 @@ def update_daily(data_dir, plan):
                     FROM stock_metadata WHERE symbol IN (SELECT unnest(?::VARCHAR[]))""", [sorted(ranges)]).fetchall()}
                 with ExitStack() as connections:
                     fetcher = None
+                    tencent_fetcher = None
                     fallback_failures = {"tencent": 0, "eastmoney": 0}
                     lifecycle_failures = 0
                     for symbol, (start, end) in sorted(ranges.items()):
-                        emit(stage="download", message=f"历史包缺少 {symbol}，通过通达信补齐 {start} 至 {end}",
+                        emit(stage="download", message=f"补齐 {symbol} 的日线缺口：{start} 至 {end}",
                              completed=processed, total=total)
                         try:
                             from simtradedata.web.daily_categories import is_exchange_etf, ETF_SHARE_CLASSES
@@ -336,7 +330,7 @@ def update_daily(data_dir, plan):
                                 yield symbol, pd.DataFrame()
                                 continue
                             # Refresh of an ETF absent from the archive still fetches the requested range.
-                            missing_only = request["mode"] in {"auto", "incremental"} or symbol in archived_etfs
+                            missing_only = request["mode"] in {"auto", "incremental"} or symbol in archived_securities
                             source_errors = {"lifecycle": lifecycle_error} if lifecycle_error else {}
 
                             def matching_rows(data):
@@ -358,15 +352,20 @@ def update_daily(data_dir, plan):
                                     fetcher = timed_call("mootdx_request", connections.enter_context, MootdxFetcher())
                                 frame = matching_rows(timed_call("mootdx_request", fetcher.fetch_daily_bars, symbol, start, end))
                             except Exception as error:
-                                if not is_exchange_etf(symbol):
+                                if not is_exchange_etf(symbol) and symbol not in stock_candidates:
                                     raise
                                 source_errors["mootdx"] = str(error)
                                 frame = pd.DataFrame()
                             if frame.empty and "mootdx" not in source_errors:
                                 source_errors["mootdx"] = "No records matched the missing dates"
                             providers = [("tencent", fetch_etf_daily_tencent), ("eastmoney", fetch_etf_daily_fallback)]
+                            if symbol in stock_candidates:
+                                from simtradedata.fetchers.tencent_fetcher import TencentFetcher
+                                if tencent_fetcher is None:
+                                    tencent_fetcher = connections.enter_context(TencentFetcher())
+                                providers = [("tencent", tencent_fetcher.fetch_daily_bars)]
                             outstanding = set(gap_dates) - set(frame['date'].dt.strftime('%Y-%m-%d')) if not frame.empty else set(gap_dates)
-                            if (frame.empty or (missing_only and outstanding)) and is_exchange_etf(symbol):
+                            if (frame.empty or (missing_only and outstanding)) and (is_exchange_etf(symbol) or symbol in stock_candidates):
                                 for provider, load in providers:
                                     if fallback_failures[provider] >= 3:
                                         source_errors[provider] = "Skipped after repeated connection failures in this task"
@@ -433,7 +432,7 @@ def update_daily(data_dir, plan):
     importer.stats['records_imported'] = prefilled['written']
     found, skipped = set(), set()
     try:
-        archive_wanted, archive_dates = wanted, {}
+        archive_wanted, archive_dates = wanted if wanted is not None else available, {}
         existing_ranges, invalid_dates = {}, {}
         if not importer.full_import:
             existing_ranges = {symbol: (first, last) for symbol, first, last in importer.writer.conn.execute("""
@@ -476,7 +475,7 @@ def update_daily(data_dir, plan):
         for symbol, frame in source_frames():
             first_source = symbol not in found
             found.add(symbol)
-            if symbol in archive_dates and not is_exchange_etf(symbol):
+            if symbol in archive_dates and not is_exchange_etf(symbol) and symbol not in stock_candidates:
                 source_dates = set(pd.to_datetime(frame['date']).dt.strftime('%Y%m%d').astype(int)) if not frame.empty else set()
                 unresolved = sorted(archive_dates[symbol] - source_dates)
                 if unresolved:
@@ -759,7 +758,7 @@ def main(argv=None):
         action = {"daily": update_daily, "fundamentals": update_fundamentals, "pcf": update_pcf,
                   "calendar": update_calendar}[plan["request"]["dataset"]]
         result = {"written": 0, "skipped": 0, "failed_units": []} if request['dataset'] == 'daily' and plan.get('daily_work_pending') is False else action(data_dir, plan)
-        if request['dataset'] == 'daily' and request['mode'] in {'auto', 'incremental', 'refresh'}:
+        if request['dataset'] == 'daily' and request['mode'] in {'auto', 'incremental', 'refresh'} and any(is_exchange_etf(symbol) for symbol in request['symbols']):
             extra = update_etf_research(data_dir, plan)
             result['etf_research'] = extra
             result['failed_units'].extend(extra['failed_units'])

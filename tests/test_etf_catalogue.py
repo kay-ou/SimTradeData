@@ -209,7 +209,7 @@ def test_missing_etf_empty_response_is_not_reported_as_success(tmp_path, monkeyp
         assert writer.conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='551000.SS'").fetchone()[0] == 0
 
 
-def test_all_market_automatically_saves_missing_etfs_and_continues_failures(tmp_path, monkeypatch):
+def test_all_market_does_not_automatically_download_missing_etfs(tmp_path, monkeypatch):
     from tests.ui_server import seed
     from tests.test_webadmin import request
     from simtradedata.web.plans import build_plan
@@ -229,15 +229,14 @@ def test_all_market_automatically_saves_missing_etfs_and_continues_failures(tmp_
     monkeypatch.setattr(MootdxFetcher, 'fetch_daily_bars', fetch)
     plan = build_plan(tmp_path, request(mode='auto'))
     result = update_daily(tmp_path, plan)
-    assert calls == ['551000.SS', '551001.SS']
-    assert result['failed_units'][0]['unit'] == '551001.SS'
+    assert calls == []
+    assert result['failed_units'] == []
     with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
-        assert writer.conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='551000.SS'").fetchone()[0] == 3
+        assert writer.conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='551000.SS'").fetchone()[0] == 0
     calls.clear()
     result = update_daily(tmp_path, plan)
-    assert calls == ['551001.SS']
-    # Both the complete stock in the archive and the saved ETF are skipped.
-    assert result['skipped'] == 2
+    assert calls == []
+    assert result['written'] == 0
 
 
 def test_all_market_offline_does_not_discover_or_fetch_etfs(tmp_path, monkeypatch):
@@ -259,15 +258,16 @@ def test_etf_db_gaps_include_history_before_first_unverified_bar(tmp_path):
     assert gaps == {'551000.SS': ('2026-11-19','2026-11-19'), '551001.SS': ('2026-11-18','2026-11-19'), '551002.SS': ('2026-11-18','2026-11-20')}
 
 
-def test_manager_does_not_claim_all_market_complete_when_etf_absent(tmp_path):
+def test_manager_does_not_add_etf_work_to_default_stock_scope(tmp_path):
     from tests.ui_server import seed
     from tests.test_webadmin import request
     from simtradedata.web.jobs import JobManager
     seed(tmp_path)
     manager = JobManager(tmp_path)
-    manager.etf_catalogue = Mock(get=lambda: {'running': False, 'error': None, 'warnings': [], 'etfs': [item('551000.SS')]})
+    manager.etf_catalogue = Mock(get=Mock(return_value={'running': False, 'error': None, 'warnings': [], 'etfs': [item('551000.SS')]}))
     result = manager._include_etfs(request(mode='auto'), {'work_pending': False})
-    assert result['work_pending'] and result['update_summary']['pending_etfs'] == 1
+    assert result['work_pending'] is False
+    manager.etf_catalogue.get.assert_not_called()
 
 
 def test_daily_statistics_separate_etfs_stocks_and_lofs(tmp_path):

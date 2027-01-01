@@ -26,18 +26,20 @@ def source(directory):
                              index=pd.to_datetime(['2014-12-31','2026-11-17','2026-11-18','2026-11-19','2026-11-20'])))
 
 
-def test_export_preserves_unknown_gaps_and_includes_etfs_pcf_and_manifest(tmp_path):
+def test_export_preserves_stock_gaps_and_excludes_etf_extensions(tmp_path):
     source(tmp_path)
     result = export_bundle(tmp_path, 'cn')
-    assert result['files']['stocks'] == 1 and result['files']['etfs'] == 1 and result['files']['etf_pcf'] == 1
+    assert result['files']['stocks'] == 1 and result['files']['etfs'] == 0 and result['files']['etf_pcf'] == 0
     with tarfile.open(tmp_path / 'export/simtradedata-cn.tar.gz') as archive:
-        assert {'stocks/600000.SS.parquet','stocks/159919.SZ.parquet','metadata/benchmark.parquet',
-                'metadata/metadata_versions.parquet', 'etf_pcf/159919.SZ/2026-11-20.parquet','manifest.json'} <= set(archive.getnames())
+        assert {'stocks/600000.SS.parquet','metadata/benchmark.parquet',
+                'metadata/metadata_versions.parquet', 'manifest.json'} <= set(archive.getnames())
         versions = pd.read_parquet(io.BytesIO(archive.extractfile('metadata/metadata_versions.parquet').read()))
         assert versions['observed_at'].notna().all()
-        frame = pd.read_parquet(io.BytesIO(archive.extractfile('stocks/159919.SZ.parquet').read()))
+        frame = pd.read_parquet(io.BytesIO(archive.extractfile('stocks/600000.SS.parquet').read()))
         assert frame['date'].dt.strftime('%Y-%m-%d').tolist() == ['2026-11-17','2026-11-19']
-        assert frame['close'].tolist() == [1.05,1.05]
+        assert frame['close'].tolist() == [5.5,10.5]
+        assert 'stocks/159919.SZ.parquet' not in archive.getnames()
+        assert not any(name.startswith(('etf_pcf/','etf_research/')) for name in archive.getnames())
         manifest = json.load(archive.extractfile('manifest.json'))
         assert manifest['package_format'] == 'simtrade-data-market-v1'
         assert manifest['historical_evidence']['fundamentals_point_in_time_verified'] is False
@@ -72,7 +74,7 @@ def test_background_export_is_serialized_and_downloads_real_bundle(tmp_path, soc
         time.sleep(.05)
     latest = manager.list_jobs()[0]
     assert latest['id'] == job['id'] and latest['status'] == 'completed', latest['logs']
-    assert latest['result']['files']['etfs'] == 1
+    assert latest['result']['files']['etfs'] == 0
     server = ThreadingHTTPServer(('127.0.0.1',0), handler_for(manager))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -80,7 +82,7 @@ def test_background_export_is_serialized_and_downloads_real_bundle(tmp_path, soc
         with urlopen(f'http://127.0.0.1:{server.server_port}/api/exports/cn/download') as response:
             assert response.headers['Content-Disposition'] == 'attachment; filename="simtradedata-cn.tar.gz"'
             with tarfile.open(fileobj=io.BytesIO(response.read())) as archive:
-                assert 'stocks/159919.SZ.parquet' in archive.getnames()
+                assert 'stocks/159919.SZ.parquet' not in archive.getnames()
     finally:
         server.shutdown(); server.server_close(); thread.join()
     assert export_status(tmp_path)['markets'][0]['artifact']['bytes'] > 0
@@ -91,23 +93,24 @@ def test_export_status_without_database_does_not_create_one(tmp_path):
     assert not (tmp_path / 'cn.duckdb').exists()
 
 
-def test_full_export_includes_etf_research_files_and_manifest(tmp_path, monkeypatch):
+def test_default_export_keeps_etf_research_outside_download_bundle(tmp_path, monkeypatch):
     from tests.test_etf_research import fake_sources
     from simtradedata.etf_research import update
     source(tmp_path)
     fake_sources(monkeypatch)
     update(tmp_path, ['159919.SZ'], end='2026-11-20')
+    local_manifest = tmp_path / 'etf_research/manifest.json'
+    before = local_manifest.read_bytes()
     result = export_bundle(tmp_path, 'cn')
-    assert result['files']['etf_research'] == 6
+    assert result['files']['etf_research'] == 0
     with tarfile.open(tmp_path / 'export/simtradedata-cn.tar.gz') as archive:
-        assert {'etf_research/nav/159919.SZ.parquet', 'etf_research/fx/usd_cny.parquet',
-                'etf_research/manifest.json'} <= set(archive.getnames())
-        manifest = json.load(archive.extractfile('etf_research/manifest.json'))
-        assert manifest['format'] == 'simtrade-etf-research-v1'
+        assert not any(name.startswith('etf_research/') for name in archive.getnames())
+    assert local_manifest.read_bytes() == before
 
 
-def test_yahoo_missing_amount_stays_unknown_in_us_export(tmp_path, monkeypatch):
+def test_yahoo_missing_amount_stays_unknown_in_us_extension(tmp_path, monkeypatch):
     from simtradedata.fetchers.yfinance_fetcher import YFinanceFetcher
+    from simtradedata.extensions import download_foreign
     frame = pd.DataFrame({'Open':[10.], 'High':[11.], 'Low':[9.], 'Close':[10.5], 'Volume':[1000], 'Stock Splits':[0.]},
                          index=pd.to_datetime(['2026-11-19']))
     monkeypatch.setattr('yfinance.download', lambda **kwargs: frame)
@@ -115,10 +118,12 @@ def test_yahoo_missing_amount_stays_unknown_in_us_export(tmp_path, monkeypatch):
     assert rows['AAPL.US']['money'].isna().all()
     with DuckDBWriter(str(tmp_path / 'us.duckdb')) as writer:
         writer.write_market_data('AAPL.US', rows['AAPL.US'])
-    export_bundle(tmp_path, 'us')
-    with tarfile.open(tmp_path / 'export/simtradedata-us.tar.gz') as archive:
-        data = pd.read_parquet(io.BytesIO(archive.extractfile('stocks/AAPL.US.parquet').read()))
-        assert data['money'].isna().all()
+    with pytest.raises(ValueError, match='扩展'):
+        export_bundle(tmp_path, 'us')
+    result = download_foreign('AAPL.US', 'us', '2026-11-19', '2026-11-19', tmp_path / 'extensions/us')
+    data = pd.read_parquet(tmp_path / 'extensions/us/AAPL.US/1d/bars.parquet')
+    assert data['money'].isna().all()
+    assert result['manifest']['data_category'] == 'extension'
 
 
 def test_export_merges_complete_benchmark_with_partial_stock_index_without_network(tmp_path, monkeypatch):

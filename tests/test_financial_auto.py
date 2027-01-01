@@ -148,7 +148,13 @@ def test_primary_update_includes_stock_financials_only(tmp_path, monkeypatch, sy
 @pytest.mark.parametrize('valid', [True, False])
 def test_primary_update_checks_financials_without_downloading_prices_or_pcf(tmp_path, monkeypatch, valid):
     import json
+    from datetime import date
     from simtradedata.web import plans, operations, recommendations
+    class RecommendationDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 20)
+    monkeypatch.setattr(recommendations, 'date', RecommendationDate)
     seed_primary(tmp_path)
     with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
         writer.conn.execute('CREATE TABLE exchange_calendar(date DATE PRIMARY KEY,is_trading_day BOOLEAN)')

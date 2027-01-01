@@ -180,6 +180,8 @@ def main():
     )
     parser.add_argument("--github", action="store_true", help="Export only sources allowed in GitHub data releases")
     args = parser.parse_args()
+    if args.market != 'cn':
+        parser.error('默认Desk完整包及增量包仅支持境内股票；海外标的使用 scripts/download_extension.py 按需下载')
     if args.metadata_only and (args.delta or args.base_version or args.target_version or args.base_history_id):
         parser.error("--metadata-only cannot be combined with delta options")
 

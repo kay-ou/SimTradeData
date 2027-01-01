@@ -73,7 +73,7 @@ def test_explicit_new_symbol_refreshes_fresh_catalogue(tmp_path, monkeypatch):
 
     def catalogue(market, cache, refresh=False):
         calls.append(refresh)
-        return [{"symbol": "NEW.US" if refresh else "OLD.US", "name": "Company", "first_trade_ms": None}]
+        return [{"symbol": "NEW.US" if refresh else "OLD.US", "name": "Company", "first_trade_ms": None, "kind": "EQUITY"}]
 
     frame = pd.DataFrame({"open": [1.], "high": [1.], "low": [1.], "close": [1.], "volume": [100]},
                          index=pd.to_datetime(["2026-11-20"]))
@@ -113,7 +113,7 @@ def test_per_security_leading_gap_is_backfilled(tmp_path, monkeypatch):
             calls.append(first)
             return {symbol: frame}, {}
 
-    monkeypatch.setattr(market_update, "catalogue", lambda *args: [{"symbol": symbol, "name": "Apple", "first_trade_ms": None}])
+    monkeypatch.setattr(market_update, "catalogue", lambda *args: [{"symbol": symbol, "name": "Apple", "first_trade_ms": None, "kind": "EQUITY"}])
     monkeypatch.setattr(market_update, "completed_session", lambda market: date(2026, 11, 4))
     monkeypatch.setattr(market_update, "YFinanceFetcher", Fetcher)
     monkeypatch.setattr(market_update.time, "sleep", lambda seconds: None)
@@ -140,9 +140,12 @@ def test_new_markets_export_the_existing_daily_contract(tmp_path, monkeypatch, m
                              index=pd.to_datetime(['2026-11-02', '2026-11-03']))
         writer.write_market_data(symbol, frame)
         output = tmp_path / 'package'
-        export_market(writer, output, market)
+        with pytest.raises(ValueError, match='扩展'):
+            export_market(writer, output, market)
+        writer.export_to_parquet(str(output), market=market)
     manifest = json.loads((output / 'manifest.json').read_text())
     assert manifest['market'] == market.upper()
+    assert manifest['data_category'] == 'extension'
     assert manifest['currency'] == currency
     daily = pd.read_parquet(output / 'stocks' / f'{symbol}.parquet')
     assert daily['money'].isna().all()
@@ -175,7 +178,7 @@ def test_resume_retries_same_session_and_interior_gaps(tmp_path, monkeypatch, fa
     monkeypatch.setattr(market_update, "YFinanceFetcher", Fetcher)
     monkeypatch.setattr(market_update, "completed_session", lambda market: date(2026, 11, 4))
     monkeypatch.setattr(market_update, "catalogue", lambda *args: [
-        {"symbol": "AAPL.US", "name": "Apple", "first_trade_ms": None}])
+        {"symbol": "AAPL.US", "name": "Apple", "first_trade_ms": None, "kind": "EQUITY"}])
     monkeypatch.setattr(market_update.time, "sleep", lambda seconds: None)
     first = market_update.update_market("us", tmp_path, tmp_path / "cache", "2026-11-02")
     assert first["status"] == "partial"
@@ -208,7 +211,7 @@ def existing_history(tmp_path, monkeypatch):
     monkeypatch.setattr(market_update, "YFinanceFetcher", Fetcher)
     monkeypatch.setattr(market_update, "completed_session", lambda market: date(2026, 11, 4))
     monkeypatch.setattr(market_update, "catalogue", lambda *args: [
-        {"symbol": "AAPL.US", "name": "Apple", "first_trade_ms": None}])
+        {"symbol": "AAPL.US", "name": "Apple", "first_trade_ms": None, "kind": "EQUITY"}])
     monkeypatch.setattr(market_update.time, "sleep", lambda seconds: None)
     return frame
 
@@ -223,6 +226,22 @@ def test_unknown_catalogue_date_preserves_stored_listing(tmp_path, existing_hist
         assert report["missing_dates"] == {}
         with DuckDBWriter(str(tmp_path / "us.duckdb")) as writer:
             assert writer.conn.execute("SELECT listed_date FROM stock_metadata WHERE symbol='AAPL.US'").fetchone()[0] == stored
+
+
+def test_default_update_records_skipped_etf_type_and_preserves_legacy_bars(tmp_path, monkeypatch, existing_history):
+    monkeypatch.setattr(market_update, 'catalogue', lambda *args: [
+        {'symbol': 'AAPL.US', 'name': 'Apple', 'first_trade_ms': None, 'kind': 'EQUITY'},
+        {'symbol': 'SPY.US', 'name': 'ETF', 'first_trade_ms': None, 'kind': 'ETF'},
+    ])
+    with DuckDBWriter(str(tmp_path / 'us.duckdb')) as writer:
+        writer.write_market_data('SPY.US', existing_history)
+        writer.conn.execute("UPDATE stocks SET close=NULL WHERE symbol='SPY.US'")
+    report = market_update.update_market('us', tmp_path, tmp_path / 'cache', '2026-11-02')
+    assert report['status'] == 'completed' and report['failed'] == {}
+    with DuckDBWriter(str(tmp_path / 'us.duckdb')) as writer:
+        assert writer.conn.execute("SELECT security_type FROM stock_metadata WHERE symbol='SPY.US'").fetchone() == ('ETF',)
+        assert writer.conn.execute("SELECT count(*) FROM stocks WHERE symbol='SPY.US'").fetchone()[0] == 3
+        assert market_update.expected_securities(writer.conn, 'us', '2026-11-02', '2026-11-04').symbol.tolist() == ['AAPL.US']
 
 
 @pytest.mark.parametrize("bad", ["open=NULL", "high=8", "low=12", "close=-1",
@@ -254,7 +273,7 @@ def test_rejections_outside_historical_request_do_not_fail(tmp_path, existing_hi
     assert report["rejected_dates"]["AAPL.US"] == rejected
 
 
-def test_publication_lag_fails_cli_requested_session(tmp_path, monkeypatch, existing_history):
+def test_publication_lag_fails_legacy_updater_requested_session(tmp_path, monkeypatch, existing_history):
     frame = existing_history.iloc[:2]
 
     class Fetcher:
@@ -265,10 +284,7 @@ def test_publication_lag_fails_cli_requested_session(tmp_path, monkeypatch, exis
             return {"AAPL.US": frame}, {}
 
     monkeypatch.setattr(market_update, "YFinanceFetcher", Fetcher)
-    result = market_update.main(["--data-dir", str(tmp_path), "--cache-dir", str(tmp_path / "cache"),
-                                 "--markets", "us", "--start-date", "2026-11-02"])
-    report = json.loads((tmp_path / "cache/us/update.json").read_text(encoding="utf-8"))
-    assert result == 1
+    report = market_update.update_market('us', tmp_path, tmp_path / 'cache', '2026-11-02', symbols=['AAPL.US'])
     assert report["status"] == "partial"
     assert report["calendar_end"] == "2026-11-04"
     assert "daily_freshness" in report["failed"]

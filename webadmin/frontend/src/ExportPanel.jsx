@@ -2,11 +2,10 @@ import { useEffect, useState } from 'react';
 import { api, number } from './api';
 import { t, locale } from './i18n';
 
-export default function ExportPanel({ active, pending, job, refresh, onExport, onCancel, selectedMarket = 'cn' }) {
+export default function ExportPanel({ active, pending, job, refresh, onExport, onCancel }) {
   const [market, setMarket] = useState('cn');
   const [status, setStatus] = useState(null);
   const [error, setError] = useState('');
-  useEffect(() => setMarket(selectedMarket), [selectedMarket]);
   useEffect(() => {
     const controller = new AbortController();
     api('/api/exports', undefined, controller.signal).then(setStatus)
@@ -22,9 +21,9 @@ export default function ExportPanel({ active, pending, job, refresh, onExport, o
     catch (reason) { setError(reason.message); }
   }
   return <section className="export-panel" aria-labelledby="export-title">
-    <div className="section-heading"><div><h2 id="export-title">{t('导出回测数据包')}</h2><p>{t('导出所选市场全部已保存历史，不受上方更新范围限制。')}</p></div></div>
-    <p className="field-help">{t('Parquet 格式，包含行情、除权除息、财务、估值和元数据；A股包同时包含已保存的ETF与PCF。')}</p>
-    <div className="export-controls"><label>{t('导出市场')}<select aria-label={t('导出市场')} value={market} onChange={event => setMarket(event.target.value)} disabled={exporting || pending}><option value="cn">{t('沪深股票与ETF')}</option><option value="us">{t('美股')}</option><option value="hk">{t('港股')}</option><option value="tw">{t('台湾')}</option><option value="de">{t('德国')}</option></select></label>
+    <div className="section-heading"><div><h2 id="export-title">{t('导出回测数据包')}</h2><p>{t('导出境内股票全部已保存历史，不受上方更新范围限制。')}</p></div></div>
+    <p className="field-help">{t('默认包包含股票行情、除权除息、财务、估值和元数据；ETF及海外标的单独按需下载。')}</p>
+    <div className="export-controls"><label>{t('导出市场')}<select aria-label={t('导出市场')} value={market} onChange={event => setMarket(event.target.value)} disabled={exporting || pending}><option value="cn">{t('境内股票')}</option></select></label>
       <button type="button" onClick={start} disabled={Boolean(active) || pending || !selected?.available}>{pending ? t('正在准备…') : t('生成数据包')}</button>
       {selected?.artifact && <a className="secondary" href={selected.artifact.download_url} download>{t('下载数据包')} · {size}</a>}
     </div>

@@ -1,7 +1,6 @@
 """Build the shared SimTradeLab/SimTradeDesk Parquet contract into an atomic local download."""
 
 import json
-import shutil
 import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,8 +13,8 @@ from simtradedata.market_export import export_market
 
 
 def artifact_path(data_dir, market):
-    if market not in {'cn', 'us', 'hk', 'tw', 'de'}:
-        raise ValueError('请选择支持的市场')
+    if market != 'cn':
+        raise ValueError('默认Desk数据包仅包含境内股票；海外标的请按需下载扩展数据')
     root = Path(data_dir) / 'export'
     path = root / f'simtradedata-{market}.tar.gz'
     if root.is_symlink() or path.is_symlink():
@@ -25,7 +24,7 @@ def artifact_path(data_dir, market):
 
 def export_status(data_dir):
     rows = []
-    for market in ['cn', 'us', 'hk', 'tw', 'de']:
+    for market in ['cn']:
         path = artifact_path(data_dir, market)
         artifact = None
         if path.is_file():
@@ -47,11 +46,10 @@ def cleanup_export(data_dir, market):
 def export_bundle(data_dir, market):
     from simtradedata.writers.duckdb_writer import DuckDBWriter
     from simtradedata.web.operations import emit
-    from simtradedata.web.coverage import read_pcf_archive
+    output = artifact_path(data_dir, market)
     database = Path(data_dir) / f'{market}.duckdb'
     if not database.is_file():
         raise ValueError('所选市场尚无数据库，请先获取数据')
-    output = artifact_path(data_dir, market)
     output.parent.mkdir(parents=True, exist_ok=True)
     if (output.parent / f'.simtradedata-{market}-staging').is_symlink():
         raise ValueError('导出路径不能是符号链接')
@@ -59,9 +57,9 @@ def export_bundle(data_dir, market):
     stage = output.parent / f'.simtradedata-{market}-staging'
     temporary = output.with_suffix('.tmp')
     try:
-        emit(stage='export', message='正在导出股票与ETF行情', completed=0, total=7)
+        emit(stage='export', message='正在导出股票回测数据', completed=0, total=7)
         with DuckDBWriter(str(database)) as writer:
-            where = writer._cn_stock_filter_sql('s.symbol') if market == 'cn' else 'TRUE'
+            where = writer._market_security_filter_sql(market, 's.symbol')
             rows = writer.conn.execute(f'SELECT COUNT(*) FROM stocks s WHERE {where}').fetchone()[0]
             if not rows:
                 raise ValueError('所选市场尚无可导出的行情')
@@ -77,7 +75,7 @@ def export_bundle(data_dir, market):
             labels = {'stocks': '行情导出完成', 'exrights': '除权除息导出完成',
                       'fundamentals': '财务导出完成', 'valuation': '估值导出完成', 'metadata': '元数据导出完成'}
             export_market(writer, str(stage), market,
-                progress_callback=lambda name, step: emit(stage='export', message='正在导出股票与ETF行情' if name == 'stocks' and step < 1 else labels[name], completed=step, total=7))
+                progress_callback=lambda name, step: emit(stage='export', message='正在导出股票回测数据' if name == 'stocks' and step < 1 else labels[name], completed=step, total=7))
         counts = {}
         for folder in ['stocks', 'exrights', 'fundamentals', 'valuation', 'metadata']:
             files = list((stage / folder).glob('*.parquet'))
@@ -91,13 +89,6 @@ def export_bundle(data_dir, market):
         counts['etf_pcf'] = 0
         research_manifest = stage / 'etf_research' / 'manifest.json'
         counts['etf_research'] = len(json.loads(research_manifest.read_text())['datasets']) if research_manifest.exists() else 0
-        if market == 'cn':
-            for path in (Path(data_dir) / 'etf_pcf').glob('*/*.parquet'):
-                read_pcf_archive(path, path.parent.name, path.stem)
-                target = stage / 'etf_pcf' / path.parent.name / path.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target)
-                counts['etf_pcf'] += 1
         manifest_path = stage / 'manifest.json'
         manifest = json.loads(manifest_path.read_text())
         manifest['files'] = counts

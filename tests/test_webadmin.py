@@ -531,7 +531,7 @@ def test_noop_does_not_launch_process_or_create_task(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('available', [True, False])
-def test_worker_preserves_catalogue_etf_gaps_when_stock_dates_are_complete(tmp_path, monkeypatch, available):
+def test_worker_preserves_explicit_etf_gaps_when_stock_dates_are_complete(tmp_path, monkeypatch, available):
     from contextlib import redirect_stdout
     from io import StringIO
     from tests.ui_server import seed
@@ -547,6 +547,7 @@ def test_worker_preserves_catalogue_etf_gaps_when_stock_dates_are_complete(tmp_p
             index=pd.to_datetime(['2026-11-20'])))
         writer.conn.execute("INSERT INTO stock_metadata(symbol,listed_date) VALUES ('551000.SS','2026-11-18')")
     assert build_plan(tmp_path, body)['daily_work_pending'] is False
+    body = request(mode='auto', symbols=['551000.SS'])
     catalogue = [{'symbol': '551000.SS'}]
     monkeypatch.setattr('simtradedata.web.etf_catalogue.load_etfs', lambda: (catalogue, []))
     monkeypatch.setattr('simtradedata.etf_research.pending', lambda *args: False)
@@ -831,11 +832,11 @@ def test_daily_supplements_dates_missing_inside_etf_archive(tmp_path, monkeypatc
     plan = build_plan(tmp_path, request(mode='auto', symbols=symbols))
     result = update_daily(tmp_path, plan)
     assert result['failed_units'] == []
-    assert calls == [('159919.SZ', '2026-11-19', '2026-11-19')]
+    assert calls == ([('159919.SZ', '2026-11-19', '2026-11-19')] if scope == 'selected' else [])
     with duckdb.connect(str(tmp_path / 'cn.duckdb'), read_only=True) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='159919.SZ'").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='159919.SZ'").fetchone()[0] == (3 if scope == 'selected' else 0)
     update_daily(tmp_path, plan)
-    assert len(calls) == 1
+    assert len(calls) == (1 if scope == 'selected' else 0)
 
 
 @pytest.mark.parametrize('damage', ['zero_price', 'missing_field', 'invalid_date'])
@@ -900,7 +901,8 @@ def test_plan_augmentation_receives_normalized_optional_symbols(tmp_path):
     del body['symbols']
     plan = manager.preview(body)
     assert plan['request']['symbols'] == []
-    assert plan['checking_etfs'] is True
+    assert 'checking_etfs' not in plan
+    manager.etf_catalogue.get.assert_not_called()
 
 
 @pytest.mark.parametrize('mode',['auto','incremental'])
@@ -932,8 +934,8 @@ def test_etf_plan_cannot_claim_complete_when_calendar_is_incomplete(tmp_path):
     manager.etf_catalogue=Mock()
     manager.etf_catalogue.get.return_value={'running':False,'error':None,'warnings':[],
         'etfs':[{'symbol':'159919.SZ'}]}
-    result=manager._include_etfs(request(mode='auto'),{'work_pending':False,'status':'up_to_date'})
-    assert result['work_pending'] and result['needs_calendar'] and result['status']=='ready'
+    result=manager._include_etfs(request(mode='auto', symbols=['159919.SZ']),{'work_pending':False,'status':'up_to_date'})
+    assert result['work_pending'] and result['status']=='ready'
 
 
 @pytest.mark.parametrize("mode", ["incremental", "refresh"])

@@ -14,7 +14,9 @@ from simtradedata.writers.duckdb_writer import DuckDBWriter
 
 @pytest.fixture(autouse=True)
 def completed(monkeypatch):
-    monkeypatch.setattr(validation, 'completed_session', lambda market: '2026-12-04')
+    original = validation.completed_session
+    monkeypatch.setattr(validation, 'completed_session', lambda market, through=None: '2026-12-04')
+    return original
 
 
 def database(root, missing=None):
@@ -187,6 +189,31 @@ def test_effective_scope_reports_completed_cutoff(tmp_path):
     assert report['status'] == 'pass'
     assert report['effective_scopes'][0]['end_date'] == '2026-12-04'
     assert report['source_completeness_verified'] is False
+
+
+def test_historical_acceptance_does_not_require_calendar_for_current_year(tmp_path, monkeypatch, completed):
+    import pandas as pd
+    from simtradedata import etf_research
+    class Clock(pd.Timestamp):
+        @classmethod
+        def now(cls, **kwargs):
+            return pd.Timestamp('2027-01-05 18:00', tz='Asia/Shanghai')
+
+    monkeypatch.setattr(etf_research, 'pd', SimpleNamespace(Timestamp=Clock, Timedelta=pd.Timedelta, isna=pd.isna))
+    monkeypatch.setattr(validation, 'completed_session', completed)
+    database(tmp_path)
+    assert validation.require_updates(tmp_path, [scope()])['status'] == 'pass'
+    with DuckDBWriter(str(tmp_path / 'cn.duckdb')) as writer:
+        writer.conn.execute("DELETE FROM stocks WHERE symbol='000001.SZ' AND date='2026-12-02'")
+    assert validation.validate_updates(tmp_path, [scope()])['status'] == 'fail'
+
+
+def test_unsupported_calendar_request_is_not_truncated_to_old_history(tmp_path, monkeypatch, completed):
+    monkeypatch.setattr(validation, 'completed_session', completed)
+    database(tmp_path)
+    report = validation.validate_updates(tmp_path, [scope(start_date='2027-01-04', end_date='2027-01-05')])
+    assert report['status'] == 'fail'
+    assert report['effective_scopes'] == []
 
 
 def test_unknown_listing_bound_is_reported_as_uncertainty(tmp_path):

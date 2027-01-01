@@ -267,7 +267,7 @@ def is_stock_code(filename: str) -> bool:
 class TdxDayImporter:
     """Import TDX daily data into DuckDB database."""
 
-    def __init__(self, db_path: str = DEFAULT_DB_PATH, full_import: bool = False):
+    def __init__(self, db_path: str = DEFAULT_DB_PATH, full_import: bool = False, stocks_only: bool = False):
         """
         Initialize importer.
 
@@ -279,6 +279,7 @@ class TdxDayImporter:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.writer = DuckDBWriter(db_path=str(self.db_path))
         self.full_import = full_import
+        self.stocks_only = stocks_only
 
         self.stats = {
             "files_processed": 0,
@@ -444,6 +445,9 @@ class TdxDayImporter:
                 symbol = filename_to_ptrade_code(filename)
                 if not symbol:
                     self.stats["files_skipped"] += 1
+                    continue
+                if self.stocks_only and is_etf_code(symbol):
+                    self.stats['files_skipped'] += 1
                     continue
 
                 # Parse data

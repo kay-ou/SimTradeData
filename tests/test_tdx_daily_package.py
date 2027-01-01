@@ -4,7 +4,6 @@ import zipfile
 import zlib
 
 import duckdb
-import pandas as pd
 import pytest
 import requests
 
@@ -58,17 +57,17 @@ def prepare(tmp_path, monkeypatch):
     return build_plan(tmp_path, request)
 
 
-def test_incremental_day_updates_stock_and_etf_without_parsing_old_archive(tmp_path, monkeypatch):
+def test_incremental_day_updates_stocks_without_etfs_or_parsing_old_archive(tmp_path, monkeypatch):
     plan = prepare(tmp_path, monkeypatch)
     frame = parse_daily_package(package(), '2026-11-20')
     monkeypatch.setattr('simtradedata.web.daily_incremental.fetch_daily_package', lambda day: frame)
     monkeypatch.setattr('scripts.import_tdx_day.parse_tdx_day_file', lambda *args, **kwargs: pytest.fail('Complete old history must not be reparsed'))
     result = update_daily(tmp_path, plan)
-    assert result['written'] == 2 and not result['failed_units']
+    assert result['written'] == 1 and not result['failed_units']
     assert result['timings']['archive_parse'] == 0
     with duckdb.connect(str(tmp_path / 'cn.duckdb'), read_only=True) as conn:
-        assert conn.execute("SELECT close,volume,money FROM stocks WHERE symbol='159919.SZ'").fetchone() == (10.5,1000,10500.)
-        assert conn.execute("SELECT COUNT(*) FROM data_change_log WHERE date='2026-11-20'").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM stocks WHERE symbol='159919.SZ'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM data_change_log WHERE date='2026-11-20'").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("error", [requests.HTTPError("404"), zlib.error("corrupt member"), EOFError("truncated member")])

@@ -99,7 +99,7 @@ def test_core_full_delta_and_metadata_exports_keep_market_identity(tmp_path, mar
 
 
 @pytest.mark.parametrize("market,symbol", REGIONS)
-def test_cli_accepts_regional_metadata_export(tmp_path, market, symbol):
+def test_cli_routes_overseas_metadata_to_independent_extensions(tmp_path, market, symbol):
     database = tmp_path / f"{market}.duckdb"
     with DuckDBWriter(str(database)) as writer:
         writer.write_market_data(symbol, pd.DataFrame({"open": [10.], "high": [11.], "low": [9.],
@@ -109,8 +109,9 @@ def test_cli_accepts_regional_metadata_export(tmp_path, market, symbol):
     output = tmp_path / "cli"
     result = subprocess.run([sys.executable, str(script), "--market", market, "--db", str(database),
                              "--metadata-only", "--output", str(output)], check=False, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert (output / "metadata" / "version.parquet").exists()
+    assert result.returncode == 2, result.stderr
+    assert "scripts/download_extension.py" in result.stderr
+    assert not (output / "metadata" / "version.parquet").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Requires Linux shell")

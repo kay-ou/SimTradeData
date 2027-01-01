@@ -19,12 +19,15 @@ class UpdateValidationError(RuntimeError):
     pass
 
 
-def completed_session(market):
+def completed_session(market, through=None):
     if market == 'cn':
         from simtradedata.etf_research import default_end_date
-        return default_end_date().date().isoformat()
+        return (default_end_date(through) if through is not None else default_end_date()).date().isoformat()
     import exchange_calendars as xc
     now = pd.Timestamp.now(tz='UTC')
+    if through is not None:
+        requested = pd.Timestamp(through).normalize().tz_localize(MARKETS[market]['timezone']) + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        now = min(now, requested.tz_convert('UTC'))
     calendar = xc.get_calendar(MARKETS[market]['calendar'])
     schedule = calendar.schedule.loc[str(now.date() - pd.Timedelta(days=35)):str(now.date())]
     closed = schedule[schedule['close'] <= now]
@@ -72,6 +75,10 @@ def _source_gaps(conn, source, start, end, symbols, require_fresh=False, table='
         if not name.endswith('.day') or (table == 'stocks' and not is_stock_code(name)):
             continue
         symbol = filename_to_ptrade_code(name)
+        if table == 'stocks' and not symbols:
+            from simtradedata.utils.code_utils import is_etf_code
+            if is_etf_code(symbol):
+                continue
         if table == 'benchmark' and symbol != BENCHMARK_CONFIG['default_index']:
             continue
         if symbols and symbol not in symbols:
@@ -114,9 +121,10 @@ def _daily_symbols(conn, market, end):
     from scripts.check_integrity import _stock_universe, _is_cn_symbol
     symbols = _stock_universe(conn, market, end)[0]
     if market == 'cn':
-        from simtradedata.web.daily_categories import is_exchange_etf
         symbols = sorted(set(symbols) | {row[0] for row in conn.execute('SELECT DISTINCT symbol FROM stocks').fetchall()
-                                        if _is_cn_symbol(row[0]) or is_exchange_etf(row[0])})
+                                        if _is_cn_symbol(row[0])})
+        from simtradedata.utils.code_utils import is_etf_code
+        symbols = [symbol for symbol in symbols if not is_etf_code(symbol)]
     return symbols
 
 
@@ -224,7 +232,7 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
             if pd.Timestamp(start) > pd.Timestamp(end):
                 raise ValueError('验收日期范围不合法')
             if dataset in {'daily', 'valuation', 'integrity', 'benchmark', 'stock_status'}:
-                end = min(end, completed_session(market))
+                end = min(end, completed_session(market, end))
             if start > end:
                 requested_end = scope.get('end_date') or start
                 empty = False
@@ -243,6 +251,26 @@ def validate_updates(data_dir, scopes, failed_units=(), db_path=None):
                 from simtradedata.etf_research import pending
                 if pending(data_dir, start, end, symbols or None):
                     failures.append({'unit': 'etf_research', 'detail': 'ETF资料仍有未解决项、失效回执或缺失文件'})
+            elif dataset == 'convertible_bonds':
+                observed = pd.Timestamp(scope['observed_at'])
+                expected = scope['expected_rows']
+                if observed.tzinfo is None or not isinstance(expected, int) or expected <= 0:
+                    raise ValueError('可转债验收需要带时区的观察时间和正数来源记录数')
+                with open_database(database, read_only=True) as conn:
+                    rows = conn.execute('SELECT * FROM convertible_bonds WHERE observed_at=?', [observed]).fetchdf()
+                if len(rows) != expected:
+                    failures.append({'unit': 'convertible_bonds', 'detail': '可转债快照入库数量与完整来源不符'})
+                if not rows.empty:
+                    import hashlib
+                    from simtradedata.fetchers.convertible_bonds import CB_COLUMNS, parse_convertible_bonds
+                    records = [json.loads(raw) for raw in rows.raw_record]
+                    parsed = parse_convertible_bonds(records, observed, json.loads(rows.source_params.iloc[0]))
+                    stored = rows[CB_COLUMNS].sort_values('bond_code').reset_index(drop=True)
+                    if any(not ((parsed[column] == stored[column]) | (parsed[column].isna() & stored[column].isna())).all()
+                           for column in CB_COLUMNS):
+                        failures.append({'unit': 'convertible_bonds', 'detail': '可转债字段或来源证据与原始快照不符'})
+                    if any(hashlib.sha256(raw.encode()).hexdigest() != digest for raw, digest in zip(rows.raw_record, rows.raw_sha256)):
+                        failures.append({'unit': 'convertible_bonds', 'detail': '可转债原始记录哈希不符'})
             elif dataset == 'calendar':
                 if not calendar_covers(data_dir, start, end, db_path=database):
                     failures.append({'unit': 'calendar', 'detail': '交易日历未完整覆盖请求范围'})

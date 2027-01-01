@@ -37,7 +37,7 @@ def test_nasdaq_history_uses_official_datetime_request_format(tmp_path, monkeypa
 def fake_sources(monkeypatch, value=1.0):
     calls = []
     monkeypatch.setattr(
-        research, "default_end_date", lambda: pd.Timestamp("2026-11-26")
+        research, "default_end_date", lambda through=None: pd.Timestamp("2026-11-26")
     )
 
     def dataset(key, cutoff):
@@ -76,6 +76,8 @@ def fake_sources(monkeypatch, value=1.0):
             )
         ],
     )
+    monkeypatch.setattr(research, "_vix", lambda client, cutoff, start: dataset("indexes/vix", cutoff))
+    monkeypatch.setattr(research, "_treasury", lambda client, cutoff, start: dataset("rates/us_treasury", cutoff))
     return calls
 
 
@@ -174,7 +176,7 @@ def test_successful_export_refresh_publishes_complete_new_package(tmp_path, monk
     research.export(tmp_path, output)
     fake_sources(monkeypatch, value=2.0)
     research.update(tmp_path, ["513100.SS"], force=True)
-    assert research.export(tmp_path, output) == 6
+    assert research.export(tmp_path, output) == 8
     target = output / "etf_research"
     manifest = json.loads((target / "manifest.json").read_text())
     for record in manifest["datasets"].values():
@@ -321,7 +323,8 @@ def test_cli_distinguishes_partial_data_from_failed_refresh(tmp_path, monkeypatc
             {"unit": "158000.SZ", "status": "partial", "category": "source_empty", "detail": "没有公告"},
             {"unit": "159917.SZ", "status": "failed", "category": "source_unavailable", "detail": "页面不存在"},
         ]})
-    assert download_etf_research.main(["--data-dir", str(tmp_path), "--symbols", "158000.SZ,159917.SZ"]) == 1
+    assert download_etf_research.main(["--data-dir", str(tmp_path), "--symbols", "158000.SZ,159917.SZ",
+                                      "--end-date", "2026-11-20"]) == 1
     output = capsys.readouterr().out
     assert "失败 1 个，资料不完整 1 个" in output
     assert "资料不完整，已保存可用数据" in output
@@ -352,6 +355,34 @@ def test_default_date_tracks_current_china_time_without_fixed_research_cutoff(
         ),
     )
     assert str(research.default_end_date().date()) == expected
+
+
+@pytest.mark.parametrize('current,end,expected', [
+    ('2027-01-01 18:00', '2026-11-20', '2026-11-20'),
+    ('2027-01-01 18:00', '2026-11-22', '2026-11-20'),
+    ('2026-11-20 15:00', '2026-11-20', '2026-11-19'),
+])
+def test_explicit_historical_cutoff_uses_requested_calendar_range(monkeypatch, current, end, expected):
+    class Clock(pd.Timestamp):
+        @classmethod
+        def now(cls, **kwargs):
+            return pd.Timestamp(current, tz='Asia/Shanghai')
+
+    monkeypatch.setattr(research, 'pd', SimpleNamespace(Timestamp=Clock, Timedelta=pd.Timedelta, isna=pd.isna))
+    assert research.date_range('2026-11-18', end) == ('2026-11-18', pd.Timestamp(expected))
+
+
+def test_unknown_calendar_horizon_still_rejects_latest_and_explicit_requests(monkeypatch):
+    class Clock(pd.Timestamp):
+        @classmethod
+        def now(cls, **kwargs):
+            return pd.Timestamp('2027-01-05 18:00', tz='Asia/Shanghai')
+
+    monkeypatch.setattr(research, 'pd', SimpleNamespace(Timestamp=Clock, Timedelta=pd.Timedelta, isna=pd.isna))
+    with pytest.raises(ValueError, match='calendar does not cover'):
+        research.default_end_date()
+    with pytest.raises(ValueError, match='calendar does not cover'):
+        research.date_range('2027-01-04', '2027-01-05')
 
 
 def test_history_merge_keeps_committed_local_revision_over_new_fallback(tmp_path):
@@ -395,7 +426,7 @@ def test_same_scope_skips_but_refresh_requeries_and_preserves_history(
     count = len(calls)
     assert not research.pending(tmp_path, "2013-01-01", "2026-11-20", ["513100.SS"])
     repeat = research.update(tmp_path, ["513100.SS"], end="2026-11-20")
-    assert repeat["skipped"] == 6 and len(calls) == count
+    assert repeat["skipped"] == 8 and len(calls) == count
     research.update(tmp_path, ["513100.SS"], end="2026-11-26", force=True)
     manifest = research._manifest(tmp_path / "etf_research")
     frame = pd.read_parquet(
@@ -516,7 +547,7 @@ def test_export_includes_supplemental_data_and_rejects_corruption(
     fake_sources(monkeypatch)
     research.update(tmp_path, ["513100.SS"], end="2026-11-20")
     target = tmp_path / "export"
-    assert research.export(tmp_path, target) == 6
+    assert research.export(tmp_path, target) == 8
     assert (target / "etf_research/nav/513100.SS.parquet").is_file()
     manifest = research._manifest(tmp_path / "etf_research")
     path = tmp_path / "etf_research" / manifest["datasets"]["nav/513100.SS"]["path"]
@@ -874,7 +905,7 @@ def test_restore_exact_backup_recovers_update_and_export(tmp_path, monkeypatch, 
     assert failed["failed_units"]
     research.restore_dataset(tmp_path, key, tmp_path / "backup/etf_research/nav/513100.SS.parquet")
     assert not research.update(tmp_path, ["513100.SS"], end="2026-11-20")["failed_units"]
-    assert research.export(tmp_path, tmp_path / "export") == 6
+    assert research.export(tmp_path, tmp_path / "export") == 8
 
 
 def test_restore_rejects_partial_history_without_changing_manifest(tmp_path, monkeypatch):
@@ -1315,7 +1346,7 @@ def test_calendar_hole_does_not_verify_an_earlier_required_session(tmp_path):
 def test_verified_h10_publication_values_are_not_replaced_by_refetch(tmp_path, monkeypatch):
     fake_sources(monkeypatch)
     monkeypatch.setattr(research, "REFERENCE_UNITS", ["usd_cny"])
-    monkeypatch.setattr(research, "default_end_date", lambda: pd.Timestamp("2026-11-30"))
+    monkeypatch.setattr(research, "default_end_date", lambda through=None: pd.Timestamp("2026-11-30"))
     revised = [False]
 
     def fx(*args):

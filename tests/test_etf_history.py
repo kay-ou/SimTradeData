@@ -6,6 +6,12 @@ import pytest
 import requests
 
 from simtradedata.web.etf_history import fetch_etf_daily_tencent
+from simtradedata.resilience.cooldown import SmartCooldown
+
+
+@pytest.fixture(autouse=True)
+def isolated_tencent_cooldown(monkeypatch):
+    monkeypatch.setattr('simtradedata.fetchers.base_fetcher.cooldown_manager', SmartCooldown())
 
 
 def test_tencent_amount_units_and_date_filter(monkeypatch):
